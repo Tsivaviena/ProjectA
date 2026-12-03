@@ -37,7 +37,13 @@ object AppExtractor {
         onProgress: (String) -> Unit = {}
     ): Result<ExtractionResult> = withContext(Dispatchers.IO) {
         try {
-            val report = existingReport ?: AppAnalyserEngine.analyze(app, index, rootGranted, onProgress)
+            val report = existingReport ?: AppAnalyserEngine.analyze(
+                app = app,
+                index = index,
+                rootGranted = rootGranted,
+                tempDir = context.cacheDir,
+                onProgress = onProgress
+            )
             val source = index.sources.firstOrNull { it.id == app.sourceId }
             val useRoot = (source?.accessMode == AccessMode.ROOT_SU) || rootGranted
 
@@ -55,7 +61,7 @@ object AppExtractor {
 
             var rawCount = 0
 
-            // 1. Extract APK + adjacent files preserving partition relative paths with strict confinement
+            // 1. Extract APK + adjacent files (.odex/.vdex/.art/.prof/.dm/.so) preserving partition relative paths
             onProgress("Copie des fichiers bruts vers sdcard/APPPORT/ExtractAPP…")
             val apkRel = app.apkPath.removePrefix(app.partitionPath).trimStart('/')
             val apkDest = PathConfinement.resolveSafeChild(rawDir, "partition/${app.partitionType.badgeCode}/$apkRel")
@@ -86,38 +92,56 @@ object AppExtractor {
                 if (SymlinkSafeFileGateway.copyFileTo(p, dest, useRoot)) rawCount++
             }
 
-            // 4. Copy related APKs (overlays RRO / sharedUserId peers)
+            // 4. Copy related APKs (overlays RRO / sharedUserId peers / same-dir splits)
             for (peer in report.relatedApks) {
-                val peerDest = PathConfinement.resolveSafeChild(rawDir, "related_apks/${peer.apkPath.substringAfterLast('/')}") ?: continue
+                val peerRel = peer.apkPath.removePrefix(peer.partitionPath).trimStart('/')
+                val peerDest = PathConfinement.resolveSafeChild(rawDir, "related_apks/$peerRel") ?: continue
                 if (SymlinkSafeFileGateway.copyFileTo(peer.apkPath, peerDest, useRoot)) rawCount++
             }
 
-            // 5. Copy referenced config/SELinux/init.rc files
-            val configPaths = report.configLineMatches.map { it.filePath }.distinct().take(60)
+            // 5. Copy ALL referenced config / SELinux / init.rc / permissions / public.libraries files
+            val configPaths = report.configLineMatches.map { it.filePath }.distinct()
+            val configContextBuilder = StringBuilder()
             for (cfgPath in configPaths) {
                 val cfgDest = PathConfinement.resolveSafeChild(rawDir, "configs/$cfgPath") ?: continue
                 if (SymlinkSafeFileGateway.copyFileTo(cfgPath, cfgDest, useRoot)) rawCount++
+
+                val lines = SymlinkSafeFileGateway.readTextLines(cfgPath, useRoot, maxBytes = 2 * 1024 * 1024)
+                if (lines.isNotEmpty()) {
+                    val matchedNums = report.configLineMatches
+                        .filter { it.filePath == cfgPath }
+                        .map { it.lineNumber }
+                        .distinct()
+                    configContextBuilder.appendLine("=== $cfgPath ===")
+                    matchedNums.forEach { ln ->
+                        val from = (ln - 4).coerceAtLeast(1)
+                        val to = (ln + 4).coerceAtMost(lines.size)
+                        configContextBuilder.appendLine("--- Lignes $from..$to (cible #$ln) ---")
+                        for (i in from..to) {
+                            val marker = if (i == ln) ">>" else "  "
+                            configContextBuilder.appendLine("$marker ${i.toString().padStart(4)}: ${lines[i - 1]}")
+                        }
+                    }
+                    configContextBuilder.appendLine()
+                }
+            }
+            if (configContextBuilder.isNotEmpty()) {
+                File(appOutDir, "matched_config_blocks.txt")
+                    .writeText(configContextBuilder.toString(), Charsets.UTF_8)
             }
 
-            // 6. Deep APK unpacking using streaming ZipFile + strict Zip-Slip canonical confinement
-            onProgress("Déballage approfondi de l'APK & quasi-code source…")
+            // 6. Complete APK unpacking directly to disk with ZipFile + strict PathConfinement (no 600-entry cap)
+            onProgress("Déballage complet de l'APK (ressources, assets, DEX, .so, META-INF)…")
             val apkUnpackDir = File(rawDir, "apk_unpacked").apply { mkdirs() }
-            var unpackedEntries = 0
-            SymlinkSafeFileGateway.streamZipEntries(
+            rawCount += SymlinkSafeFileGateway.unpackZipToDirectory(
                 archivePath = app.apkPath,
+                destDir = apkUnpackDir,
                 useRootFallback = useRoot,
-                maxEntryBytes = 32L * 1024L * 1024L,
-                shouldReadContent = { unpackedEntries < 600 },
-                onEntry = { entryName, bytes ->
-                    if (bytes == null || unpackedEntries >= 600) return@streamZipEntries
-                    val safeOut = PathConfinement.resolveSafeChild(apkUnpackDir, entryName) ?: return@streamZipEntries
-                    safeOut.parentFile?.mkdirs()
-                    safeOut.writeBytes(bytes)
-                    unpackedEntries++
-                }
+                tempDir = context.cacheDir,
+                maxEntries = 25_000
             )
 
-            // 7. Write all unpacked quasi-source files with canonical path confinement
+            // 7. Write ALL unpacked quasi-source files (decoded manifest, res/xml/*, DEX quasi-Java, ELF headers)
             var quasiCount = 0
             for (q in report.quasiSourceFiles) {
                 val qFile = PathConfinement.resolveSafeChild(quasiDir, q.relativePath) ?: continue
@@ -126,8 +150,54 @@ object AppExtractor {
                 quasiCount++
             }
 
-            // 8. Write ROM Grafting Guide (Markdown + JSON anchors)
-            onProgress("Génération des points d'ancrage ROM…")
+            // 8. Export structured dependency inventory JSON + ROM Grafting Guide
+            onProgress("Génération des points d'ancrage et du manifeste d'inventaire…")
+            val inventoryJson = JSONObject().apply {
+                put("packageName", app.packageName)
+                put("appName", app.appName)
+                put("versionName", app.versionName)
+                put("versionCode", app.versionCode)
+                put("sharedUserId", app.sharedUserId ?: JSONObject.NULL)
+                put("sourcePartition", app.partitionType.badgeCode)
+                put("locationType", app.locationType.label)
+                put("apkPath", app.apkPath)
+                put("abiDirs", JSONArray(app.abiDirs))
+                put("adjacentArtifacts", JSONArray(app.adjacentArtifacts))
+                put("requestedPermissions", JSONArray(report.requestedPermissions))
+                put("declaredPermissions", JSONArray(report.declaredPermissions))
+                put("activities", JSONArray(report.activities))
+                put("services", JSONArray(report.services))
+                put("receivers", JSONArray(report.receivers))
+                put("providers", JSONArray(report.providers))
+                put("nativeLibs", JSONArray().apply {
+                    report.nativeLibs.forEach { lib ->
+                        put(
+                            JSONObject()
+                                .put("name", lib.name)
+                                .put("abi", lib.abi)
+                                .put("sourceLocation", lib.sourceLocation)
+                                .put("pathOnPartition", lib.pathOnPartition ?: JSONObject.NULL)
+                                .put("isResolved", lib.isResolved)
+                                .put("dtNeeded", JSONArray(lib.dtNeeded))
+                                .put("jniSymbols", JSONArray(lib.jniSymbols))
+                        )
+                    }
+                })
+                put("jarDependencies", JSONArray().apply {
+                    report.jarDependencies.forEach { jar ->
+                        put(
+                            JSONObject()
+                                .put("name", jar.name)
+                                .put("isRequired", jar.isRequired)
+                                .put("isResolved", jar.isResolved)
+                                .put("pathOnPartition", jar.pathOnPartition ?: JSONObject.NULL)
+                                .put("classCount", jar.classCount)
+                        )
+                    }
+                })
+            }
+            File(appOutDir, "dependencies_inventory.json").writeText(inventoryJson.toString(2), Charsets.UTF_8)
+
             val guideFile = File(appOutDir, "ROM_GRAFTING_GUIDE.md")
             guideFile.writeText(buildMarkdownGuide(app, report), Charsets.UTF_8)
 

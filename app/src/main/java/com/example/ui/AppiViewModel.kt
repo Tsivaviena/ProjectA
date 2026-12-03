@@ -119,21 +119,33 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshSystemPermissions()
-        loadSavedSources()
+        initializeRootAndSavedSources()
         refreshQuarantine()
+    }
+
+    private fun initializeRootAndSavedSources() {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val rootResult = RootBridge.testRootAccess(ctx)
+            _uiState.update { it.copy(rootStatus = rootResult) }
+            loadSavedSources(rootResult is RootStatus.Granted)
+        }
     }
 
     fun refreshSystemPermissions() {
         val ctx = getApplication<Application>()
         val hasStorage = RootBridge.hasAllFilesAccess(ctx)
-        val manager = RootBridge.detectInstalledRootManager(ctx)
         _uiState.update { state ->
-            val updatedRoot = if (state.rootStatus is RootStatus.Unknown && manager != null) {
-                RootStatus.Unknown
-            } else {
-                state.rootStatus
+            state.copy(hasStorageAccess = hasStorage)
+        }
+        if (_uiState.value.rootStatus !is RootStatus.Granted) {
+            viewModelScope.launch {
+                val probed = RootBridge.testRootAccess(ctx)
+                if (probed is RootStatus.Granted) {
+                    _uiState.update { it.copy(rootStatus = probed) }
+                    refreshSourcesAccessAndDetection(rootGranted = true)
+                }
             }
-            state.copy(hasStorageAccess = hasStorage, rootStatus = updatedRoot)
         }
     }
 
@@ -193,31 +205,29 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun loadSavedSources() {
+    private suspend fun loadSavedSources(rootOk: Boolean) {
         val ctx = getApplication<Application>()
-        viewModelScope.launch {
-            val prefs = ctx.appiDataStore.data.first()
-            val raw = prefs[KEY_SAVED_PATHS] ?: return@launch
-            try {
-                val arr = JSONArray(raw)
-                val paths = (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
-                if (paths.isNotEmpty()) {
-                    val rootOk = _uiState.value.rootStatus is RootStatus.Granted
-                    val built = paths.map { path ->
-                        val detection = PartitionDetector.detect(path, rootOk)
-                        val mode = SymlinkSafeFileGateway.determineAccessMode(path, rootOk)
-                        PartitionSource(
-                            id = UUID.randomUUID().toString(),
-                            path = path,
-                            partitionType = detection.type,
-                            detectionReason = detection.reason,
-                            accessMode = mode
-                        )
-                    }
-                    _uiState.update { it.copy(sources = built) }
+        val prefs = ctx.appiDataStore.data.first()
+        val raw = prefs[KEY_SAVED_PATHS] ?: return
+        try {
+            val arr = JSONArray(raw)
+            val paths = (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
+            if (paths.isNotEmpty()) {
+                val built = paths.map { path ->
+                    val useRoot = rootOk || path.startsWith("/data")
+                    val detection = PartitionDetector.detect(path, useRoot)
+                    val mode = SymlinkSafeFileGateway.determineAccessMode(path, rootOk)
+                    PartitionSource(
+                        id = UUID.randomUUID().toString(),
+                        path = path,
+                        partitionType = detection.type,
+                        detectionReason = detection.reason,
+                        accessMode = mode
+                    )
                 }
-            } catch (_: Exception) {
+                _uiState.update { it.copy(sources = built) }
             }
+        } catch (_: Exception) {
         }
     }
 
@@ -362,8 +372,14 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectDirectoryForSource(path: String) {
         val sourceId = _uiState.value.pickerVisibleForSourceId ?: return
-        val rootOk = _uiState.value.rootStatus is RootStatus.Granted
+        val ctx = getApplication<Application>()
         viewModelScope.launch {
+            var rootOk = _uiState.value.rootStatus is RootStatus.Granted
+            if (!rootOk && !SymlinkSafeFileGateway.canAccessDirectly(path)) {
+                val probed = RootBridge.testRootAccess(ctx)
+                _uiState.update { it.copy(rootStatus = probed) }
+                rootOk = probed is RootStatus.Granted
+            }
             val useRoot = rootOk || path.startsWith("/data")
             val detection = PartitionDetector.detect(path, useRoot)
             val mode = SymlinkSafeFileGateway.determineAccessMode(path, rootOk)
@@ -403,18 +419,59 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val ctx = getApplication<Application>()
-        val rootOk = _uiState.value.rootStatus is RootStatus.Granted
         viewModelScope.launch {
             cachedReports.clear()
-            _uiState.update { it.copy(isScanning = true, scanProgress = "Initialisation du parcours…") }
+            _uiState.update { it.copy(isScanning = true, scanProgress = "Vérification des droits d'accès…") }
+
+            var rootOk = _uiState.value.rootStatus is RootStatus.Granted
+            val needsElevation = validSources.any {
+                !SymlinkSafeFileGateway.canAccessDirectly(it.path) || it.path.startsWith("/data")
+            }
+            if (!rootOk && needsElevation) {
+                val probed = RootBridge.testRootAccess(ctx)
+                _uiState.update { it.copy(rootStatus = probed) }
+                rootOk = probed is RootStatus.Granted
+            }
+
+            if (!rootOk) {
+                val blocked = validSources.firstOrNull { !SymlinkSafeFileGateway.canAccessDirectly(it.path) }
+                if (blocked != null) {
+                    _uiState.update {
+                        it.copy(
+                            isScanning = false,
+                            scanProgress = "",
+                            statusMessage = "Accès Root (su) requis pour lire ${blocked.path}. Autorisez dans Paramètres."
+                        )
+                    }
+                    return@launch
+                }
+            }
+
+            val refreshedSources = validSources.map { src ->
+                val useRoot = rootOk || src.path.startsWith("/data")
+                val detection = PartitionDetector.detect(src.path, useRoot)
+                val mode = SymlinkSafeFileGateway.determineAccessMode(src.path, rootOk)
+                src.copy(
+                    partitionType = detection.type,
+                    detectionReason = detection.reason,
+                    accessMode = mode
+                )
+            }
+
             val index = PartitionScanner.scanAllSources(
                 context = ctx,
-                sources = validSources,
+                sources = refreshedSources,
                 rootGranted = rootOk
             ) { msg ->
                 _uiState.update { it.copy(scanProgress = msg) }
             }
             lastIndex = index
+            val totalFilesCount = index.allFilesBySource.values.sumOf { it.size }
+            val resultMessage = if (index.apps.isEmpty() && totalFilesCount == 0) {
+                "0 fichier lisible trouvé — vérifiez les autorisations Root (su) ou le dossier sélectionné."
+            } else {
+                "${index.apps.size} application(s) détectée(s) (${index.totalSkippedSymlinks} symlinks ignorés)"
+            }
             _uiState.update { state ->
                 val mergedSources = state.sources.map { slot ->
                     index.sources.firstOrNull { it.id == slot.id } ?: slot
@@ -426,7 +483,7 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
                     scanProgress = "",
                     hasScannedOnce = true,
                     totalSkippedSymlinks = index.totalSkippedSymlinks,
-                    statusMessage = "${index.apps.size} application(s) détectée(s) (${index.totalSkippedSymlinks} symlinks ignorés)"
+                    statusMessage = resultMessage
                 )
             }
         }
@@ -444,10 +501,11 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
             onReady()
             return
         }
+        val ctx = getApplication<Application>()
         val rootOk = _uiState.value.rootStatus is RootStatus.Granted
         viewModelScope.launch {
             _uiState.update { it.copy(isAnalyzing = true, analyzeProgress = "Préparation de l'analyse…") }
-            val report = AppAnalyserEngine.analyze(app, index, rootOk) { msg ->
+            val report = AppAnalyserEngine.analyze(app, index, rootOk, tempDir = ctx.cacheDir) { msg ->
                 _uiState.update { it.copy(analyzeProgress = msg) }
             }
             cachedReports[app.id] = report
@@ -473,10 +531,11 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(pendingDebloatImpact = cached.impactReport) }
             return
         }
+        val ctx = getApplication<Application>()
         val rootOk = _uiState.value.rootStatus is RootStatus.Granted
         viewModelScope.launch {
             _uiState.update { it.copy(isAnalyzing = true, analyzeProgress = "Audit anti-bootloop de ${app.appName}…") }
-            val report = AppAnalyserEngine.analyze(app, index, rootOk)
+            val report = AppAnalyserEngine.analyze(app, index, rootOk, tempDir = ctx.cacheDir)
             cachedReports[app.id] = report
             _uiState.update {
                 it.copy(

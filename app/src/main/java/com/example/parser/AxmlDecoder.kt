@@ -14,6 +14,15 @@ data class DecodedManifest(
     val declaredPermissions: List<String>,
     val usesLibraries: List<String>,
     val usesOptionalLibraries: List<String>,
+    val usesNativeLibraries: List<String> = emptyList(),
+    val usesOptionalNativeLibraries: List<String> = emptyList(),
+    val usesFeatures: List<String> = emptyList(),
+    val metaData: Map<String, String> = emptyMap(),
+    val providerAuthorities: List<String> = emptyList(),
+    val intentActions: List<String> = emptyList(),
+    val minSdkVersion: String? = null,
+    val targetSdkVersion: String? = null,
+    val processName: String? = null,
     val activities: List<String>,
     val services: List<String>,
     val receivers: List<String>,
@@ -78,6 +87,15 @@ object AxmlDecoder {
         val declaredPermissions = linkedSetOf<String>()
         val usesLibraries = linkedSetOf<String>()
         val usesOptionalLibraries = linkedSetOf<String>()
+        val usesNativeLibraries = linkedSetOf<String>()
+        val usesOptionalNativeLibraries = linkedSetOf<String>()
+        val usesFeatures = linkedSetOf<String>()
+        val metaData = linkedMapOf<String, String>()
+        val providerAuthorities = linkedSetOf<String>()
+        val intentActions = linkedSetOf<String>()
+        var minSdkVersion: String? = null
+        var targetSdkVersion: String? = null
+        var processName: String? = null
         val activities = linkedSetOf<String>()
         val services = linkedSetOf<String>()
         val receivers = linkedSetOf<String>()
@@ -91,7 +109,7 @@ object AxmlDecoder {
         try {
             while (offset + 8 <= fileSize) {
                 val chunkType = buf.getInt(offset)
-                val chunkHeaderSize = buf.getShort(offset + 2).toInt() and 0xFFFF
+                val chunkHeaderSize = (buf.getShort(offset + 2).toInt() and 0xFFFF).coerceAtLeast(16)
                 val chunkSize = buf.getInt(offset + 4)
                 if (chunkSize < 8 || offset + chunkSize > fileSize) break
 
@@ -136,7 +154,7 @@ object AxmlDecoder {
                                 rootTagEmitted = true
                             }
 
-                            var attrOffset = offset + 16 + attrStart
+                            var attrOffset = offset + chunkHeaderSize + attrStart
                             for (i in 0 until attrCount) {
                                 if (attrOffset + 20 > offset + chunkSize) break
                                 val aNsIdx = buf.getInt(attrOffset)
@@ -168,11 +186,16 @@ object AxmlDecoder {
                                     versionCode = attrs["versionCode"]?.toLongOrNull() ?: 0L
                                     sharedUserId = attrs["sharedUserId"]?.takeIf { it.isNotBlank() }
                                 }
+                                "uses-sdk" -> {
+                                    minSdkVersion = attrs["minSdkVersion"]
+                                    targetSdkVersion = attrs["targetSdkVersion"]
+                                }
                                 "application" -> {
                                     val lbl = attrs["label"]
                                     if (!lbl.isNullOrBlank() && !lbl.startsWith("@0x")) {
                                         appLabel = lbl
                                     }
+                                    processName = attrs["process"]?.takeIf { it.isNotBlank() }
                                 }
                                 "uses-permission", "uses-permission-sdk-23" -> {
                                     attrs["name"]?.let { usesPermissions.add(it) }
@@ -188,10 +211,35 @@ object AxmlDecoder {
                                         else usesOptionalLibraries.add(libName)
                                     }
                                 }
+                                "uses-native-library" -> {
+                                    val libName = attrs["name"]
+                                    val required = attrs["required"]?.lowercase() != "false"
+                                    if (!libName.isNullOrBlank()) {
+                                        if (required) usesNativeLibraries.add(libName)
+                                        else usesOptionalNativeLibraries.add(libName)
+                                    }
+                                }
+                                "uses-feature" -> {
+                                    attrs["name"]?.takeIf { it.isNotBlank() }?.let { usesFeatures.add(it) }
+                                }
+                                "meta-data" -> {
+                                    val k = attrs["name"]
+                                    val v = attrs["value"] ?: attrs["resource"]
+                                    if (!k.isNullOrBlank() && !v.isNullOrBlank()) {
+                                        metaData[k] = v
+                                    }
+                                }
+                                "action" -> {
+                                    attrs["name"]?.takeIf { it.isNotBlank() }?.let { intentActions.add(it) }
+                                }
                                 "activity", "activity-alias" -> attrs["name"]?.let { activities.add(it) }
                                 "service" -> attrs["name"]?.let { services.add(it) }
                                 "receiver" -> attrs["name"]?.let { receivers.add(it) }
-                                "provider" -> attrs["name"]?.let { providers.add(it) }
+                                "provider" -> {
+                                    attrs["name"]?.let { providers.add(it) }
+                                    attrs["authorities"]?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }
+                                        ?.forEach { providerAuthorities.add(it) }
+                                }
                                 "overlay" -> {
                                     isOverlay = true
                                     overlayTargetPackage = attrs["targetPackage"]
@@ -238,6 +286,15 @@ object AxmlDecoder {
             declaredPermissions = declaredPermissions.toList(),
             usesLibraries = usesLibraries.toList(),
             usesOptionalLibraries = usesOptionalLibraries.toList(),
+            usesNativeLibraries = usesNativeLibraries.toList(),
+            usesOptionalNativeLibraries = usesOptionalNativeLibraries.toList(),
+            usesFeatures = usesFeatures.toList(),
+            metaData = metaData,
+            providerAuthorities = providerAuthorities.toList(),
+            intentActions = intentActions.toList(),
+            minSdkVersion = minSdkVersion,
+            targetSdkVersion = targetSdkVersion,
+            processName = processName,
             activities = activities.toList(),
             services = services.toList(),
             receivers = receivers.toList(),

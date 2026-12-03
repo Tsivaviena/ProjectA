@@ -19,11 +19,12 @@ import com.example.system.SymlinkSafeFileGateway
 import com.example.system.WalkNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 
 object AppAnalyserEngine {
 
     private val TEXT_CONFIG_EXTENSIONS = setOf(
-        ".xml", ".rc", ".prop", ".cil", ".te", ".conf", ".cfg", ".sh"
+        ".xml", ".rc", ".prop", ".cil", ".te", ".conf", ".cfg", ".sh", ".txt", ".json"
     )
     private val TEXT_CONFIG_EXACT_NAMES = setOf(
         "file_contexts",
@@ -35,31 +36,37 @@ object AppAnalyserEngine {
         "plat_seapp_contexts",
         "property_contexts",
         "service_contexts",
-        "mac_permissions.xml"
+        "mac_permissions.xml",
+        "public.libraries.txt"
     )
 
     suspend fun analyze(
         app: ScannedApp,
         index: PartitionIndex,
         rootGranted: Boolean,
+        tempDir: File? = null,
         onProgress: (String) -> Unit = {}
     ): AppAnalysisReport = withContext(Dispatchers.IO) {
         val source = index.sources.firstOrNull { it.id == app.sourceId }
         val useRoot = (source?.accessMode == AccessMode.ROOT_SU) || rootGranted
         val allWalkFiles = index.allFilesBySource.values.flatten()
 
-        onProgress("Décodage AXML & inspection DEX de ${app.appName}…")
+        onProgress("Décodage AXML, res/xml & inspection DEX de ${app.appName}…")
         var decodedManifest: DecodedManifest? = null
         val embeddedSos = linkedMapOf<String, Pair<String, ByteArray>>() // key = name@abi
         val dexResults = mutableListOf<com.example.parser.DexInspectionResult>()
+        val decodedResXmls = linkedMapOf<String, String>() // relative path -> decoded XML
 
         SymlinkSafeFileGateway.streamZipEntries(
             archivePath = app.apkPath,
             useRootFallback = useRoot,
+            tempDir = tempDir,
+            requireCentralDirectory = true,
             shouldReadContent = { name ->
                 name == "AndroidManifest.xml" ||
                     (name.startsWith("classes") && name.endsWith(".dex")) ||
-                    (name.startsWith("lib/") && name.endsWith(".so"))
+                    (name.startsWith("lib/") && name.endsWith(".so")) ||
+                    (name.startsWith("res/xml") && name.endsWith(".xml", ignoreCase = true))
             },
             onEntry = { name, bytes ->
                 if (bytes == null) return@streamZipEntries
@@ -68,13 +75,26 @@ object AppAnalyserEngine {
                         decodedManifest = AxmlDecoder.parseManifest(bytes)
                     }
                     name.startsWith("classes") && name.endsWith(".dex") -> {
-                        dexResults.add(DexDisassembler.inspect(bytes, name, maxClassesToDecompile = 60))
+                        dexResults.add(
+                            DexDisassembler.inspect(
+                                bytes = bytes,
+                                dexLabel = name,
+                                maxClassesToDecompile = 160,
+                                priorityPackagePrefix = app.packageName
+                            )
+                        )
                     }
                     name.startsWith("lib/") && name.endsWith(".so") -> {
                         val parts = name.split('/')
                         val abi = parts.getOrNull(1) ?: "unknown"
                         val libFileName = parts.last()
                         embeddedSos["$libFileName@$abi"] = abi to bytes
+                    }
+                    name.startsWith("res/xml") && name.endsWith(".xml", ignoreCase = true) -> {
+                        val parsed = AxmlDecoder.parseManifest(bytes)
+                        if (parsed.xmlText.isNotBlank()) {
+                            decodedResXmls[name] = parsed.xmlText
+                        }
                     }
                 }
             }
@@ -137,9 +157,18 @@ object AppAnalyserEngine {
             app.abiDirs.any { "64" in it } ||
             app.abiDirs.isEmpty()
 
-        // 2c. Libraries requested via DEX System.loadLibrary(...)
+        // 2c. Libraries requested via DEX System.loadLibrary(...) & manifest <uses-native-library>
         dexResults.flatMap { it.detectedNativeLibs }.forEach { libName ->
             if ("$libName|$appPrefer64" !in seenLibKeys) {
+                dtNeededQueue.addLast(libName to appPrefer64)
+            }
+        }
+        (manifest.usesNativeLibraries + manifest.usesOptionalNativeLibraries).forEach { libName ->
+            val normalized = if (libName.endsWith(".so")) libName else "lib$libName.so"
+            if ("$normalized|$appPrefer64" !in seenLibKeys) {
+                dtNeededQueue.addLast(normalized to appPrefer64)
+            }
+            if ("$libName|$appPrefer64" !in seenLibKeys && libName != normalized) {
                 dtNeededQueue.addLast(libName to appPrefer64)
             }
         }
@@ -224,6 +253,8 @@ object AppAnalyserEngine {
                 SymlinkSafeFileGateway.streamZipEntries(
                     archivePath = matchedJar.absolutePath,
                     useRootFallback = useRoot,
+                    tempDir = tempDir,
+                    requireCentralDirectory = true,
                     shouldReadContent = { name -> name.startsWith("classes") && name.endsWith(".dex") },
                     onEntry = { name, bytes ->
                         if (name.startsWith("classes") && name.endsWith(".dex") && bytes != null) {
@@ -271,8 +302,8 @@ object AppAnalyserEngine {
         )
         val selinuxMatches = lineMatches.filter { it.category == "SELinux" }
 
-        // 6. Build Quasi-Source preview list
-        val quasiFiles = buildQuasiSourceFiles(app, manifest, dexResults, nativeDeps, jarDeps, lineMatches)
+        // 6. Build Quasi-Source preview list (Manifest, res/xml/*, DEX, ELF, JAR, Configs)
+        val quasiFiles = buildQuasiSourceFiles(app, manifest, decodedResXmls, dexResults, nativeDeps, jarDeps, lineMatches)
 
         // 7. Build Grafting Anchors for porting to another Custom ROM
         val graftingAnchors = buildGraftingAnchors(app, manifest, dexResults, nativeDeps, jarDeps, lineMatches)
@@ -316,6 +347,8 @@ object AppAnalyserEngine {
             }
             manifest.sharedUserId?.let { add(it) }
             manifest.declaredPermissions.forEach { add(it) }
+            manifest.providerAuthorities.forEach { add(it) }
+            manifest.usesNativeLibraries.forEach { add(it) }
             nativeLibs.filter { it.sourceLocation.contains("APK") || it.sourceLocation.contains("Dossier") }
                 .forEach { add(it.name) }
         }.filter { it.isNotBlank() }
@@ -330,24 +363,28 @@ object AppAnalyserEngine {
                 "selinux" in lowerRel ||
                 "permissions" in lowerRel ||
                 "sysconfig" in lowerRel ||
+                "vintf" in lowerRel ||
+                "public.libraries" in lowerName ||
+                "hiddenapi" in lowerName ||
                 "init" in lowerRel ||
                 lowerName.endsWith(".prop") ||
                 lowerName.endsWith(".rc")
             (isTextExt || isExact) && (isRelevantDir || lowerName.endsWith(".rc") || lowerName.endsWith(".prop")) &&
-                node.sizeBytes <= 1024 * 1024
+                node.sizeBytes <= 2 * 1024 * 1024
         }.sortedBy { node ->
             val rel = node.relativePath.lowercase()
             when {
                 "privapp-permissions" in rel -> 0
-                "permissions" in rel || "sysconfig" in rel -> 1
+                "permissions" in rel || "sysconfig" in rel || "public.libraries" in rel -> 1
                 "selinux" in rel || "contexts" in rel -> 2
-                rel.endsWith(".rc") || rel.endsWith(".prop") -> 3
-                else -> 4
+                "vintf" in rel -> 3
+                rel.endsWith(".rc") || rel.endsWith(".prop") -> 4
+                else -> 5
             }
         }
 
         for (node in candidateFiles) {
-            val lines = SymlinkSafeFileGateway.readTextLines(node.absolutePath, useRoot, maxBytes = 1024 * 1024)
+            val lines = SymlinkSafeFileGateway.readTextLines(node.absolutePath, useRoot, maxBytes = 2 * 1024 * 1024)
             if (lines.isEmpty()) continue
             val category = categorizeConfigFile(node.relativePath)
 
@@ -367,7 +404,7 @@ object AppAnalyserEngine {
                     )
                 }
             }
-            if (matches.size >= 500) break
+            if (matches.size >= 1500) break
         }
 
         return matches
@@ -390,6 +427,7 @@ object AppAnalyserEngine {
     private fun buildQuasiSourceFiles(
         app: ScannedApp,
         manifest: DecodedManifest,
+        decodedResXmls: Map<String, String>,
         dexResults: List<com.example.parser.DexInspectionResult>,
         nativeDeps: List<NativeLibDependency>,
         jarDeps: List<JarDependency>,
@@ -406,6 +444,55 @@ object AppAnalyserEngine {
             )
         )
 
+        val metaSummary = buildString {
+            appendLine("# Métadonnées complètes extraites de ${app.packageName}")
+            appendLine("Package         : ${app.packageName}")
+            appendLine("Version         : ${manifest.versionName} (${manifest.versionCode})")
+            appendLine("SDK (min/target): ${manifest.minSdkVersion ?: "?"} / ${manifest.targetSdkVersion ?: "?"}")
+            appendLine("SharedUserId    : ${manifest.sharedUserId ?: "aucun"}")
+            appendLine("Process         : ${manifest.processName ?: app.packageName}")
+            if (manifest.usesFeatures.isNotEmpty()) {
+                appendLine("\n[uses-feature]")
+                manifest.usesFeatures.forEach { appendLine("  • $it") }
+            }
+            if (manifest.usesNativeLibraries.isNotEmpty() || manifest.usesOptionalNativeLibraries.isNotEmpty()) {
+                appendLine("\n[uses-native-library]")
+                manifest.usesNativeLibraries.forEach { appendLine("  • $it (obligatoire)") }
+                manifest.usesOptionalNativeLibraries.forEach { appendLine("  • $it (optionnelle)") }
+            }
+            if (manifest.providerAuthorities.isNotEmpty()) {
+                appendLine("\n[Provider Authorities]")
+                manifest.providerAuthorities.forEach { appendLine("  • $it") }
+            }
+            if (manifest.intentActions.isNotEmpty()) {
+                appendLine("\n[Intent Actions]")
+                manifest.intentActions.forEach { appendLine("  • $it") }
+            }
+            if (manifest.metaData.isNotEmpty()) {
+                appendLine("\n[Manifest <meta-data>]")
+                manifest.metaData.forEach { (k, v) -> appendLine("  • $k = $v") }
+            }
+        }
+        files.add(
+            QuasiSourceFile(
+                relativePath = "manifest_metadata_summary.txt",
+                kind = "Métadonnées Manifest",
+                previewContent = metaSummary.lines().take(22).joinToString("\n"),
+                fullContent = metaSummary
+            )
+        )
+
+        decodedResXmls.forEach { (resPath, xml) ->
+            files.add(
+                QuasiSourceFile(
+                    relativePath = "decoded_xml/${resPath.removePrefix("res/xml/")}",
+                    kind = "XML Ressource APK ($resPath)",
+                    previewContent = xml.lines().take(18).joinToString("\n"),
+                    fullContent = xml
+                )
+            )
+        }
+
         dexResults.forEachIndexed { index, dex ->
             val dexName = if (index == 0) "classes.dex" else "classes${index + 1}.dex"
             files.add(
@@ -416,7 +503,7 @@ object AppAnalyserEngine {
                     fullContent = dex.fullQuasiSummary
                 )
             )
-            dex.classQuasiSources.take(25).forEach { cls ->
+            dex.classQuasiSources.forEach { cls ->
                 val shortFile = cls.className.replace('.', '/') + ".pseudo.java"
                 files.add(
                     QuasiSourceFile(
@@ -517,14 +604,22 @@ object AppAnalyserEngine {
             appendLine("android_app_import {")
             appendLine("    name: \"$moduleName\",")
             appendLine("    apk: \"${app.apkPath.substringAfterLast('/')}\",")
-            appendLine("    presigned: true,")
+            if (manifest.sharedUserId == "android.uid.system") {
+                appendLine("    certificate: \"platform\",")
+            } else {
+                appendLine("    presigned: true,")
+            }
             if (isPriv) appendLine("    privileged: true,")
             if (partitionSub == "vendor") appendLine("    soc_specific: true,")
             if (partitionSub == "product") appendLine("    product_specific: true,")
             if (partitionSub == "system_ext") appendLine("    system_ext_specific: true,")
-            if (jarDeps.isNotEmpty()) {
-                val libs = jarDeps.joinToString(", ") { "\"${it.name}\"" }
+            if (jarDeps.any { it.isRequired }) {
+                val libs = jarDeps.filter { it.isRequired }.joinToString(", ") { "\"${it.name}\"" }
                 appendLine("    uses_libs: [$libs],")
+            }
+            if (jarDeps.any { !it.isRequired }) {
+                val optLibs = jarDeps.filter { !it.isRequired }.joinToString(", ") { "\"${it.name}\"" }
+                appendLine("    optional_uses_libs: [$optLibs],")
             }
             appendLine("    dex_preopt: {")
             appendLine("        enabled: false,")

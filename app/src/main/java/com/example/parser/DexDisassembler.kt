@@ -22,13 +22,20 @@ data class DexInspectionResult(
     val detectedNativeLibs: List<String>,
     val detectedSystemProperties: List<String>,
     val detectedServices: List<String>,
+    val detectedAuthorities: List<String> = emptyList(),
+    val detectedIntentActions: List<String> = emptyList(),
     val classQuasiSources: List<DexClassQuasi>,
     val fullQuasiSummary: String
 )
 
 object DexDisassembler {
 
-    fun inspect(bytes: ByteArray, dexLabel: String = "classes.dex", maxClassesToDecompile: Int = 80): DexInspectionResult {
+    fun inspect(
+        bytes: ByteArray,
+        dexLabel: String = "classes.dex",
+        maxClassesToDecompile: Int = 160,
+        priorityPackagePrefix: String = ""
+    ): DexInspectionResult {
         if (bytes.size < 112 ||
             bytes[0] != 'd'.code.toByte() ||
             bytes[1] != 'e'.code.toByte() ||
@@ -77,14 +84,17 @@ object DexDisassembler {
             if (idOff + 4 > bytes.size) "" else strings.getOrNull(buf.getInt(idOff)) ?: ""
         }
 
-        // 3. Scan strings for ROM / native / property / service clues
+        // 3. Scan strings for ROM / native / property / service / provider / intent clues
         val nativeLibs = linkedSetOf<String>()
         val sysProps = linkedSetOf<String>()
         val services = linkedSetOf<String>()
+        val authorities = linkedSetOf<String>()
+        val intentActions = linkedSetOf<String>()
 
         for (s in strings) {
             when {
-                s.startsWith("ro.") || s.startsWith("persist.") || s.startsWith("sys.") || s.startsWith("vendor.") -> {
+                s.startsWith("ro.") || s.startsWith("persist.") || s.startsWith("sys.") ||
+                    s.startsWith("vendor.") || s.startsWith("debug.") -> {
                     if (s.length in 5..80 && !s.contains(' ') && s.count { it == '.' } >= 2) {
                         sysProps.add(s)
                     }
@@ -94,6 +104,12 @@ object DexDisassembler {
                 }
                 s.contains("ServiceManager") || (s.endsWith("Service") && s.contains('.')) -> {
                     if (s.length < 120) services.add(s)
+                }
+                s.startsWith("content://") && s.length in 12..140 -> {
+                    authorities.add(s.removePrefix("content://").substringBefore('/'))
+                }
+                (".action." in s || s.startsWith("android.intent.action.")) && !s.contains(' ') && s.length < 120 -> {
+                    intentActions.add(s)
                 }
             }
         }
@@ -153,11 +169,12 @@ object DexDisassembler {
 
         val prioritized = headers.sortedBy { ch ->
             when {
+                priorityPackagePrefix.isNotBlank() && ch.className.startsWith(priorityPackagePrefix) -> 0
                 ch.className.startsWith("androidx.") ||
                     ch.className.startsWith("kotlin.") ||
                     ch.className.startsWith("kotlinx.") ||
-                    ch.className.startsWith("com.google.android.material") -> 1
-                else -> 0
+                    ch.className.startsWith("com.google.android.material") -> 2
+                else -> 1
             }
         }.take(maxClassesToDecompile)
 
@@ -247,11 +264,11 @@ object DexDisassembler {
                                     services.add(svc)
                                 }
                             )
-                            pseudoLines.take(36).forEach { line ->
+                            pseudoLines.take(120).forEach { line ->
                                 classBuilder.appendLine("        $line")
                             }
-                            if (pseudoLines.size > 36) {
-                                classBuilder.appendLine("        // ... (${pseudoLines.size - 36} instructions supplémentaires)")
+                            if (pseudoLines.size > 120) {
+                                classBuilder.appendLine("        // ... (${pseudoLines.size - 120} instructions supplémentaires)")
                             }
                         }
                     } else {
@@ -307,8 +324,16 @@ object DexDisassembler {
                 appendLine("\n// Bindings Services / SystemServer détectés :")
                 services.take(30).forEach { appendLine("//   • $it") }
             }
+            if (authorities.isNotEmpty()) {
+                appendLine("\n// ContentProviders (content://) référencés :")
+                authorities.take(30).forEach { appendLine("//   • content://$it") }
+            }
+            if (intentActions.isNotEmpty()) {
+                appendLine("\n// Actions Intent détectées :")
+                intentActions.take(30).forEach { appendLine("//   • $it") }
+            }
             appendLine("\n// Aperçu quasi-code source (${quasiList.size} classes principales) :")
-            quasiList.take(8).forEach { q ->
+            quasiList.take(12).forEach { q ->
                 appendLine()
                 appendLine(q.quasiSource)
             }
@@ -323,6 +348,8 @@ object DexDisassembler {
             detectedNativeLibs = nativeLibs.toList(),
             detectedSystemProperties = sysProps.toList(),
             detectedServices = services.toList(),
+            detectedAuthorities = authorities.toList(),
+            detectedIntentActions = intentActions.toList(),
             classQuasiSources = quasiList,
             fullQuasiSummary = summary
         )
@@ -399,7 +426,7 @@ object DexDisassembler {
                         val mIdx = buf.getShort(addr + 2).toInt() and 0xFFFF
                         val mDesc = resolveMethod(mIdx)
                         out.add("call $mDesc;")
-                        if (mDesc.contains("System.loadLibrary") && !lastConstString.isNullOrBlank()) {
+                        if ((mDesc.contains("System.loadLibrary") || mDesc.contains("System.load(")) && !lastConstString.isNullOrBlank()) {
                             onNativeLib(lastConstString!!)
                         }
                         if (mDesc.contains("SystemProperties.get") && !lastConstString.isNullOrBlank()) {

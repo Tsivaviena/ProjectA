@@ -17,9 +17,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class AppiEngineTest {
 
@@ -53,7 +56,7 @@ class AppiEngineTest {
     }
 
     @Test
-    fun `partition detector identifies system, vendor, and GSI root`() = runTest {
+    fun `partition detector identifies system, vendor, GSI root, and unpacked product`() = runTest {
         val gsiRoot = tempFolder.newFolder("gsi")
         File(gsiRoot, "system").mkdirs()
         File(gsiRoot, "vendor").mkdirs()
@@ -65,6 +68,43 @@ class AppiEngineTest {
         File(vendorDir, "build.prop").writeText("ro.vendor.build.fingerprint=google/generic\n")
         val vendorDetection = PartitionDetector.detect(vendorDir.absolutePath, useRootFallback = false)
         assertEquals(PartitionType.VENDOR, vendorDetection.type)
+
+        val erofsProduct = File(tempFolder.root, "data/local/UnpackerSystem/erofs/product").apply { mkdirs() }
+        File(erofsProduct, "etc").mkdirs()
+        File(erofsProduct, "etc/build.prop").writeText("ro.product.build.fingerprint=google/product\n")
+        val productDetection = PartitionDetector.detect(erofsProduct.absolutePath, useRootFallback = false)
+        assertEquals(PartitionType.PRODUCT, productDetection.type)
+    }
+
+    @Test
+    fun `unpackZipToDirectory unpacks all valid entries and blocks zip slip`() = runTest {
+        val zipFile = File(tempFolder.root, "sample.apk")
+        ZipOutputStream(FileOutputStream(zipFile)).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("<manifest/>".toByteArray())
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/xml/provider_paths.xml"))
+            zos.write("<paths/>".toByteArray())
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("../../outside_evil.txt"))
+            zos.write("blocked".toByteArray())
+            zos.closeEntry()
+        }
+
+        val outDir = tempFolder.newFolder("apk_unpacked")
+        val unpackedCount = SymlinkSafeFileGateway.unpackZipToDirectory(
+            archivePath = zipFile.absolutePath,
+            destDir = outDir,
+            useRootFallback = false,
+            tempDir = tempFolder.root
+        )
+
+        assertEquals(2, unpackedCount)
+        assertTrue(File(outDir, "AndroidManifest.xml").exists())
+        assertTrue(File(outDir, "res/xml/provider_paths.xml").exists())
+        assertFalse(File(tempFolder.root, "outside_evil.txt").exists())
     }
 
     @Test

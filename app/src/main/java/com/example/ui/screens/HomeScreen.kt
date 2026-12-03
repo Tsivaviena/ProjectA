@@ -434,6 +434,7 @@ private fun ScannedAppCard(
     onExtract: () -> Unit
 ) {
     Card(
+        onClick = onAnalyse,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier

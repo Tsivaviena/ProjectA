@@ -92,6 +92,45 @@ object RootBridge {
             }
         }
 
+    suspend fun copySuFileTo(
+        sourcePath: String,
+        destFile: java.io.File,
+        timeoutSec: Long = 45
+    ): Boolean = withContext(Dispatchers.IO) {
+        val q = shellQuote(sourcePath)
+        var process: Process? = null
+        try {
+            destFile.parentFile?.mkdirs()
+            process = ProcessBuilder("su", "-c", "test ! -L $q && cat $q").start()
+            val errThread = Thread {
+                try {
+                    process.errorStream.use { it.readBytes() }
+                } catch (_: Exception) {
+                }
+            }.apply { isDaemon = true; start() }
+
+            process.inputStream.use { input ->
+                destFile.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 16 * 1024)
+                }
+            }
+            val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
+            errThread.join(500)
+            if (!finished) {
+                process.destroyForcibly()
+                destFile.delete()
+                return@withContext false
+            }
+            val ok = process.exitValue() == 0 && destFile.exists() && destFile.length() > 0L
+            if (!ok) destFile.delete()
+            ok
+        } catch (_: Exception) {
+            process?.destroyForcibly()
+            destFile.delete()
+            false
+        }
+    }
+
     suspend fun testRootAccess(context: Context): RootStatus {
         val manager = detectInstalledRootManager(context)
         val result = runSuCommand("id")

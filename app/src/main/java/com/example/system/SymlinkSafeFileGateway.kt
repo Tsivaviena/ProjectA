@@ -177,7 +177,7 @@ object SymlinkSafeFileGateway {
     suspend fun walkFilesNoSymlinks(
         rootPath: String,
         useRootFallback: Boolean,
-        maxDepth: Int = 9
+        maxDepth: Int = 16
     ): WalkResult = withContext(Dispatchers.IO) {
         if (!PathConfinement.isValidAbsolutePath(rootPath)) return@withContext WalkResult(emptyList(), 0)
         val rootFile = File(rootPath)
@@ -185,10 +185,15 @@ object SymlinkSafeFileGateway {
         if (rootFile.exists() && rootFile.isDirectory && rootFile.listFiles() != null) {
             val collected = mutableListOf<WalkNode>()
             var skippedSymlinks = 0
+            var unreadableSubdirs = 0
 
             fun recurse(dir: File, depth: Int) {
                 if (depth > maxDepth) return
-                val children = dir.listFiles() ?: return
+                val children = dir.listFiles()
+                if (children == null) {
+                    unreadableSubdirs++
+                    return
+                }
                 for (child in children) {
                     if (isSymlinkDirect(child)) {
                         skippedSymlinks++
@@ -216,22 +221,24 @@ object SymlinkSafeFileGateway {
             } else {
                 skippedSymlinks++
             }
-            return@withContext WalkResult(collected, skippedSymlinks)
+            if (unreadableSubdirs == 0 || !useRootFallback) {
+                return@withContext WalkResult(collected, skippedSymlinks)
+            }
         }
 
         if (!useRootFallback) return@withContext WalkResult(emptyList(), 0)
 
-        // Root shell traversal using find -P (never follow symlinks)
+        // Portable Toybox/BusyBox root traversal (POSIX find never follows symlinks unless -L/-H is passed)
         val q = RootBridge.shellQuote(normalizedRoot)
-        val cmd = "find -P $q -maxdepth $maxDepth \\( -type l -printf 'L|%p\\n' -o -type f -printf 'F|%s|%p\\n' \\) 2>/dev/null"
-        var res = RootBridge.runSuCommand(cmd, timeoutSec = 30)
-        if (res.exitCode != 0 && res.stdout.isBlank()) {
-            // Toybox / busybox fallback without -printf
-            val fallbackCmd = "find -P $q -maxdepth $maxDepth -type l 2>/dev/null | while IFS= read -r l; do printf 'L|%s\\n' \"\$l\"; done; " +
-                "find -P $q -maxdepth $maxDepth -type f 2>/dev/null | while IFS= read -r p; do " +
-                "sz=\$(stat -c '%s' \"\$p\" 2>/dev/null || wc -c < \"\$p\" 2>/dev/null || echo 0); printf 'F|%s|%s\\n' \"\$sz\" \"\$p\"; done"
-            res = RootBridge.runSuCommand(fallbackCmd, timeoutSec = 45)
-        }
+        val cmd = "FIND_BIN='find -P'; \$FIND_BIN $q -maxdepth 0 >/dev/null 2>&1 || FIND_BIN='find'; " +
+            "\$FIND_BIN $q -maxdepth $maxDepth -type l 2>/dev/null | sed 's/^/L|/'; " +
+            "if stat -c '%s' /dev/null >/dev/null 2>&1 && \$FIND_BIN $q -maxdepth 0 -exec true {} + >/dev/null 2>&1; then " +
+            "\$FIND_BIN $q -maxdepth $maxDepth -type f -exec stat -c 'F|%s|%n' {} + 2>/dev/null; " +
+            "else " +
+            "\$FIND_BIN $q -maxdepth $maxDepth -type f 2>/dev/null | while IFS= read -r p; do " +
+            "sz=\$(wc -c < \"\$p\" 2>/dev/null || echo 0); printf 'F|%s|%s\\n' \"\$sz\" \"\$p\"; done; " +
+            "fi"
+        val res = RootBridge.runSuCommand(cmd, timeoutSec = 90)
 
         val collected = mutableListOf<WalkNode>()
         var skipped = 0
@@ -255,63 +262,144 @@ object SymlinkSafeFileGateway {
 
     /**
      * Streams ZIP entries (APK/JAR) directly from disk via ZipFile when readable,
-     * avoiding loading huge 200MB+ APKs into heap memory. Falls back to streaming su stdout.
+     * avoiding loading huge 200MB+ APKs into heap memory. When root-only, uses ZipInputStream
+     * for lightweight scans or copies safely to a temporary file for exact Central Directory ZipFile reads.
      */
     suspend fun streamZipEntries(
         archivePath: String,
         useRootFallback: Boolean,
         maxEntryBytes: Long = DEFAULT_MAX_ZIP_ENTRY_BYTES,
+        tempDir: File? = null,
+        requireCentralDirectory: Boolean = false,
         shouldReadContent: (entryName: String) -> Boolean,
         onEntry: (entryName: String, bytes: ByteArray?) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
         val file = File(archivePath)
         if (file.exists() && file.canRead() && !isSymlinkDirect(file)) {
-            return@withContext try {
-                ZipFile(file).use { zip ->
-                    val entries = zip.entries()
-                    while (entries.hasMoreElements()) {
-                        val entry = entries.nextElement()
-                        if (entry.isDirectory) continue
-                        if (shouldReadContent(entry.name)) {
-                            val bytes = zip.getInputStream(entry).use { readBounded(it, maxEntryBytes) }
-                            onEntry(entry.name, bytes)
-                        } else {
-                            onEntry(entry.name, null)
-                        }
-                    }
-                }
-                true
-            } catch (_: Exception) {
-                false
-            }
+            return@withContext readWithZipFile(file, maxEntryBytes, shouldReadContent, onEntry)
         }
 
         if (!useRootFallback) return@withContext false
-        val q = RootBridge.shellQuote(archivePath)
-        var process: Process? = null
-        return@withContext try {
-            process = ProcessBuilder("su", "-c", "test ! -L $q && cat $q").start()
-            ZipInputStream(process.inputStream).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory) {
-                        if (shouldReadContent(entry.name)) {
-                            val bytes = readBounded(zis, maxEntryBytes)
-                            onEntry(entry.name, bytes)
-                        } else {
-                            onEntry(entry.name, null)
+
+        if (!requireCentralDirectory) {
+            val q = RootBridge.shellQuote(archivePath)
+            var process: Process? = null
+            var seenEntries = 0
+            val streamOk = try {
+                process = ProcessBuilder("su", "-c", "test ! -L $q && cat $q").start()
+                ZipInputStream(process.inputStream).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            seenEntries++
+                            if (shouldReadContent(entry.name)) {
+                                val bytes = readBounded(zis, maxEntryBytes)
+                                onEntry(entry.name, bytes)
+                            } else {
+                                onEntry(entry.name, null)
+                            }
                         }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
+                }
+                process.waitFor(25, TimeUnit.SECONDS) && seenEntries > 0
+            } catch (_: Exception) {
+                process?.destroyForcibly()
+                false
+            }
+            if (streamOk) return@withContext true
+        }
+
+        val scratchDir = tempDir ?: System.getProperty("java.io.tmpdir")?.let { File(it) } ?: return@withContext false
+        val tempZip = File.createTempFile("appi_zip_", ".apk", scratchDir)
+        return@withContext try {
+            if (!RootBridge.copySuFileTo(archivePath, tempZip)) {
+                false
+            } else {
+                readWithZipFile(tempZip, maxEntryBytes, shouldReadContent, onEntry)
+            }
+        } finally {
+            tempZip.delete()
+        }
+    }
+
+    private fun readWithZipFile(
+        zipFileOnDisk: File,
+        maxEntryBytes: Long,
+        shouldReadContent: (entryName: String) -> Boolean,
+        onEntry: (entryName: String, bytes: ByteArray?) -> Unit
+    ): Boolean {
+        return try {
+            ZipFile(zipFileOnDisk).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (entry.isDirectory) continue
+                    if (shouldReadContent(entry.name)) {
+                        val bytes = zip.getInputStream(entry).use { readBounded(it, maxEntryBytes) }
+                        onEntry(entry.name, bytes)
+                    } else {
+                        onEntry(entry.name, null)
+                    }
                 }
             }
-            process.waitFor(20, TimeUnit.SECONDS)
             true
         } catch (_: Exception) {
-            process?.destroyForcibly()
             false
         }
+    }
+
+    /**
+     * Unpacks all non-directory archive entries directly to disk under strict canonical
+     * PathConfinement without buffering entire files in memory.
+     */
+    suspend fun unpackZipToDirectory(
+        archivePath: String,
+        destDir: File,
+        useRootFallback: Boolean,
+        tempDir: File?,
+        maxEntries: Int = 25_000
+    ): Int = withContext(Dispatchers.IO) {
+        val file = File(archivePath)
+        var tempZip: File? = null
+        val readableZip = when {
+            file.exists() && file.canRead() && !isSymlinkDirect(file) -> file
+            useRootFallback -> {
+                val scratch = tempDir ?: System.getProperty("java.io.tmpdir")?.let { File(it) } ?: return@withContext 0
+                val tmp = File.createTempFile("appi_unpack_", ".apk", scratch)
+                if (!RootBridge.copySuFileTo(archivePath, tmp, timeoutSec = 90)) {
+                    tmp.delete()
+                    return@withContext 0
+                }
+                tempZip = tmp
+                tmp
+            }
+            else -> return@withContext 0
+        }
+
+        var count = 0
+        try {
+            ZipFile(readableZip).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements() && count < maxEntries) {
+                    val entry = entries.nextElement()
+                    if (entry.isDirectory) continue
+                    val safeOut = PathConfinement.resolveSafeChild(destDir, entry.name) ?: continue
+                    safeOut.parentFile?.mkdirs()
+                    zip.getInputStream(entry).use { input ->
+                        safeOut.outputStream().use { output ->
+                            input.copyTo(output, bufferSize = 16 * 1024)
+                        }
+                    }
+                    count++
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            tempZip?.delete()
+        }
+        count
     }
 
     private fun readBounded(input: InputStream, maxBytes: Long): ByteArray? {
@@ -384,16 +472,12 @@ object SymlinkSafeFileGateway {
         val qSrc = RootBridge.shellQuote(sourcePath)
         val qDst = RootBridge.shellQuote(destFile.absolutePath)
         val qDir = RootBridge.shellQuote(destFile.parentFile?.absolutePath ?: "/sdcard")
-        if (RootBridge.runSuCommand("test ! -L $qSrc && mkdir -p $qDir && cp -p $qSrc $qDst").exitCode == 0) {
+        if (RootBridge.runSuCommand("test ! -L $qSrc && mkdir -p $qDir && cp $qSrc $qDst").exitCode == 0 &&
+            destFile.exists() && destFile.length() > 0L
+        ) {
             return@withContext true
         }
-        val bytes = readBytes(sourcePath, true) ?: return@withContext false
-        try {
-            destFile.writeBytes(bytes)
-            true
-        } catch (_: Exception) {
-            false
-        }
+        RootBridge.copySuFileTo(sourcePath, destFile)
     }
 
     suspend fun moveFile(

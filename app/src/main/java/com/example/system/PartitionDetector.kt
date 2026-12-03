@@ -15,16 +15,13 @@ object PartitionDetector {
         val normalized = path.trimEnd('/').lowercase()
         val leafName = normalized.substringAfterLast('/')
 
-        // 1. Check /data/local explicitly
-        if (normalized == "/data/local" || normalized.startsWith("/data/local/")) {
-            val hasPartitionLayout = ("app" in childNames || "priv-app" in childNames) &&
-                ("build.prop" in childNames || "framework" in childNames)
-            if (!hasPartitionLayout && !("system" in childNames && "vendor" in childNames)) {
-                return PartitionDetectionResult(
-                    type = PartitionType.DATA_LOCAL,
-                    reason = "Répertoire interne /data/local détecté"
-                )
-            }
+        // 1. Check exact /data/local workspace root; subdirectories (e.g. /data/local/UnpackerSystem/erofs/system)
+        // must proceed through partition & GSI signature checks below.
+        if (normalized == "/data/local") {
+            return PartitionDetectionResult(
+                type = PartitionType.DATA_LOCAL,
+                reason = "Répertoire interne /data/local détecté"
+            )
         }
 
         // 2. Check APEX module structure

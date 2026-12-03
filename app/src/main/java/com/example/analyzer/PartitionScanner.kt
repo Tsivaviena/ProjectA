@@ -63,7 +63,7 @@ object PartitionScanner {
             val walk = SymlinkSafeFileGateway.walkFilesNoSymlinks(
                 rootPath = source.path,
                 useRootFallback = useRoot,
-                maxDepth = 9
+                maxDepth = 16
             )
             totalSymlinks += walk.skippedSymlinks
             allFilesMap[source.id] = walk.files
@@ -120,6 +120,7 @@ object PartitionScanner {
         SymlinkSafeFileGateway.streamZipEntries(
             archivePath = apkNode.absolutePath,
             useRootFallback = useRoot,
+            tempDir = context.cacheDir,
             shouldReadContent = { name -> name == "AndroidManifest.xml" },
             onEntry = { name, bytes ->
                 when {
