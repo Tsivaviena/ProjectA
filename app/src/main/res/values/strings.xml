@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">APPi</string>
+    <string name="app_subtitle">ROM &amp; GSI Kit</string>
+    <string name="action_scan_partitions">Scanner les partitions</string>
+    <string name="action_add_directory">Ajouter un répertoire</string>
+    <string name="action_pick_directory">Parcourir</string>
+    <string name="action_remove_directory">Retirer ce répertoire</string>
+    <string name="action_settings">Paramètres</string>
+    <string name="action_quarantine">Quarantaine</string>
+    <string name="action_back">Retour</string>
+    <string name="action_analyse">Analyser</string>
+    <string name="action_debloat">Debloater</string>
+    <string name="action_extract">Extraire</string>
+    <string name="action_restore">Restaurer</string>
+    <string name="action_grant_root">Tester / Accorder Root (su)</string>
+    <string name="action_open_magisk_ksu">Ouvrir Magisk / KernelSU</string>
+    <string name="action_grant_storage">Autoriser l\'accès au stockage</string>
+    <string name="action_open_data_local">Accès rapide /data/local</string>
+    <string name="action_select_current_dir">Sélectionner ce dossier</string>
+    <string name="label_sources_section">Répertoires &amp; Partitions</string>
+    <string name="label_apps_section">Applications détectées (sans exception)</string>
+    <string name="hint_search_apps">Rechercher un nom, package, APK ou lib…</string>
+    <string name="label_symlink_policy">Liens symboliques strictement ignorés</string>
+    <string name="empty_sources_title">Aucune partition sélectionnée</string>
+    <string name="empty_sources_desc">Ajoutez un ou plusieurs dossiers de partitions déballées (system, vendor, product, GSI) ou explorez /data/local.</string>
+    <string name="empty_apps_title">Prêt pour l\'analyse</string>
+    <string name="empty_apps_desc">Sélectionnez vos répertoires puis appuyez sur « Scanner les partitions » pour lister toutes les applications sans exception.</string>
+    <string name="settings_title">Paramètres système</string>
+    <string name="quarantine_title">Quarantaine &amp; Restauration</string>
+    <string name="picker_title">Gestionnaire de répertoires</string>
+</resources>

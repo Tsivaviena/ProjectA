@@ -1,0 +1,6 @@
+{
+  "name": "APPi",
+  "description": "Analyseur, Debloater sécurisé et Extracteur hors-ligne d'applications pour partitions et GSI Android déballés.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
