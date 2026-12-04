@@ -138,7 +138,19 @@ data class AppAnalysisReport(
     val configLineMatches: List<ConfigLineMatch>,
     val quasiSourceFiles: List<QuasiSourceFile>,
     val graftingAnchors: List<GraftingAnchor>,
-    val impactReport: DebloatImpactReport
+    val impactReport: DebloatImpactReport,
+    val oemFrameworkApis: List<String> = emptyList(),
+    val settingsKeys: List<String> = emptyList(),
+    val dexServices: List<String> = emptyList(),
+    val dexSystemProperties: List<String> = emptyList(),
+    val dexNativeMethods: List<String> = emptyList(),
+    val dexAuthorities: List<String> = emptyList(),
+    val dexIntentActions: List<String> = emptyList(),
+    val portReadinessWarnings: List<String> = emptyList(),
+    val usesFeatures: List<String> = emptyList(),
+    val metaData: Map<String, String> = emptyMap(),
+    val minSdkVersion: String? = null,
+    val targetSdkVersion: String? = null
 )
 
 data class QuarantineEntry(
@@ -169,7 +181,9 @@ data class ExtractionResult(
     val rawFilesCount: Int,
     val quasiSourceCount: Int,
     val anchorsCount: Int,
-    val summaryPath: String
+    val summaryPath: String,
+    val apkFilePath: String = "",
+    val apkSizeBytes: Long = 0L
 )
 
 data class FileEntry(

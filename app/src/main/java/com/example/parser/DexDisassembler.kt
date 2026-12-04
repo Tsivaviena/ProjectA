@@ -24,6 +24,9 @@ data class DexInspectionResult(
     val detectedServices: List<String>,
     val detectedAuthorities: List<String> = emptyList(),
     val detectedIntentActions: List<String> = emptyList(),
+    val detectedOemApis: List<String> = emptyList(),
+    val detectedSettingsKeys: List<String> = emptyList(),
+    val detectedNativeMethods: List<String> = emptyList(),
     val classQuasiSources: List<DexClassQuasi>,
     val fullQuasiSummary: String
 )
@@ -111,6 +114,41 @@ object DexDisassembler {
                 (".action." in s || s.startsWith("android.intent.action.")) && !s.contains(' ') && s.length < 120 -> {
                     intentActions.add(s)
                 }
+            }
+        }
+
+        val oemApis = linkedSetOf<String>()
+        val settingsKeys = linkedSetOf<String>()
+        val nativeMethods = linkedSetOf<String>()
+
+        for (rawType in types) {
+            val jt = descriptorToJava(rawType).removeSuffix("[]")
+            if ('.' !in jt) continue
+            val isHiddenOrOem = jt.startsWith("vendor.") ||
+                jt.startsWith("com.qualcomm.") ||
+                jt.startsWith("com.qti.") ||
+                jt.startsWith("com.mediatek.") ||
+                jt.startsWith("com.samsung.") ||
+                jt.startsWith("com.sec.") ||
+                jt.startsWith("com.oplus.") ||
+                jt.startsWith("com.coloros.") ||
+                jt.startsWith("com.heytap.") ||
+                jt.startsWith("miui.") ||
+                jt.startsWith("com.miui.") ||
+                jt.startsWith("com.xiaomi.") ||
+                jt.startsWith("com.huawei.") ||
+                jt.startsWith("com.hihonor.") ||
+                jt.startsWith("com.motorola.") ||
+                jt.startsWith("com.oneplus.") ||
+                jt.startsWith("com.sony.") ||
+                jt.startsWith("android.os.SystemProperties") ||
+                jt.startsWith("android.os.ServiceManager") ||
+                jt.startsWith("android.os.HwBinder") ||
+                jt.startsWith("android.hardware.") ||
+                jt.startsWith("android.hidl.") ||
+                jt.startsWith("com.android.internal.")
+            if (isHiddenOrOem && (priorityPackagePrefix.isBlank() || !jt.startsWith(priorityPackagePrefix))) {
+                oemApis.add(jt)
             }
         }
 
@@ -238,6 +276,9 @@ object DexDisassembler {
 
                 fun processMethod(mIdx: Int, mFlags: Int, codeOff: Int) {
                     val sig = resolveMethod(mIdx)
+                    if ((mFlags and 0x0100) != 0) {
+                        nativeMethods.add("${ch.className} -> $sig")
+                    }
                     classBuilder.appendLine("    ${formatAccessFlags(mFlags)}$sig {")
                     if (codeOff > 0 && codeOff + 16 <= bytes.size) {
                         val insnsSize = buf.getInt(codeOff + 12).coerceIn(0, 4096)
@@ -253,7 +294,7 @@ object DexDisassembler {
                                 resolveField = ::resolveField,
                                 onNativeLib = { lib ->
                                     classLibs.add(lib)
-                                    nativeLibs.add("lib$lib.so")
+                                    nativeLibs.add(if (lib.endsWith(".so")) lib else "lib$lib.so")
                                 },
                                 onSysProp = { prop ->
                                     classProps.add(prop)
@@ -262,6 +303,9 @@ object DexDisassembler {
                                 onService = { svc ->
                                     classServices.add(svc)
                                     services.add(svc)
+                                },
+                                onSettingsKey = { key ->
+                                    settingsKeys.add(key)
                                 }
                             )
                             pseudoLines.take(120).forEach { line ->
@@ -332,6 +376,18 @@ object DexDisassembler {
                 appendLine("\n// Actions Intent détectées :")
                 intentActions.take(30).forEach { appendLine("//   • $it") }
             }
+            if (oemApis.isNotEmpty()) {
+                appendLine("\n// APIs OEM / Cachées (@hide) / Vendor / HAL utilisées :")
+                oemApis.take(60).forEach { appendLine("//   • $it") }
+            }
+            if (nativeMethods.isNotEmpty()) {
+                appendLine("\n// Méthodes Java 'native' (liaisons JNI) :")
+                nativeMethods.take(40).forEach { appendLine("//   • $it") }
+            }
+            if (settingsKeys.isNotEmpty()) {
+                appendLine("\n// Clés Settings (System / Secure / Global) lues ou écrites :")
+                settingsKeys.take(30).forEach { appendLine("//   • $it") }
+            }
             appendLine("\n// Aperçu quasi-code source (${quasiList.size} classes principales) :")
             quasiList.take(12).forEach { q ->
                 appendLine()
@@ -350,6 +406,9 @@ object DexDisassembler {
             detectedServices = services.toList(),
             detectedAuthorities = authorities.toList(),
             detectedIntentActions = intentActions.toList(),
+            detectedOemApis = oemApis.toList(),
+            detectedSettingsKeys = settingsKeys.toList(),
+            detectedNativeMethods = nativeMethods.toList(),
             classQuasiSources = quasiList,
             fullQuasiSummary = summary
         )
@@ -365,7 +424,8 @@ object DexDisassembler {
         resolveField: (Int) -> String,
         onNativeLib: (String) -> Unit,
         onSysProp: (String) -> Unit,
-        onService: (String) -> Unit
+        onService: (String) -> Unit,
+        onSettingsKey: (String) -> Unit
     ): List<String> {
         val out = mutableListOf<String>()
         var pc = 0
@@ -435,6 +495,14 @@ object DexDisassembler {
                         if ((mDesc.contains("ServiceManager") || mDesc.contains("getSystemService")) && !lastConstString.isNullOrBlank()) {
                             onService(lastConstString!!)
                         }
+                        if ((mDesc.contains("Settings\$System.") ||
+                                mDesc.contains("Settings\$Secure.") ||
+                                mDesc.contains("Settings\$Global.")) &&
+                            !lastConstString.isNullOrBlank() &&
+                            lastConstString!!.length in 3..80
+                        ) {
+                            onSettingsKey(lastConstString!!)
+                        }
                     }
                     3
                 }
@@ -487,6 +555,7 @@ object DexDisassembler {
         if ((flags and 0x0004) != 0) parts.add("protected")
         if ((flags and 0x0008) != 0) parts.add("static")
         if ((flags and 0x0010) != 0) parts.add("final")
+        if ((flags and 0x0100) != 0) parts.add("native")
         return if (parts.isEmpty()) "" else parts.joinToString(" ") + " "
     }
 

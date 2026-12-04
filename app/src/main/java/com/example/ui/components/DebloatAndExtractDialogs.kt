@@ -177,9 +177,12 @@ fun ExtractionResultDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
-                    text = "${result.app.appName} (${result.app.packageName}) a été extrait avec toutes ses dépendances et points d'ancrage ROM.",
+                    text = "${result.app.appName} (${result.app.packageName}) a été extrait avec l'APK, ses dépendances et ses kits de portage ROM.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Surface(
@@ -193,9 +196,17 @@ fun ExtractionResultDialog(
                         modifier = Modifier.padding(10.dp)
                     )
                 }
-                Text("• Fichiers bruts copiés : ${result.rawFilesCount}", style = MaterialTheme.typography.bodyMedium)
+                val apkName = result.apkFilePath.substringAfterLast('/').ifBlank { "${result.app.appName}.apk" }
+                val sizeMb = String.format("%.2f Mo", result.apkSizeBytes / (1024.0 * 1024.0))
+                Text("• APK principal vérifié : $apkName ($sizeMb)", style = MaterialTheme.typography.bodyMedium)
+                Text("• Fichiers bruts & déballés : ${result.rawFilesCount}", style = MaterialTheme.typography.bodyMedium)
                 Text("• Fichiers quasi-code source : ${result.quasiSourceCount}", style = MaterialTheme.typography.bodyMedium)
-                Text("• Points d'ancrage ROM : ${result.anchorsCount} (ROM_GRAFTING_GUIDE.md)", style = MaterialTheme.typography.bodyMedium)
+                Text("• Points d'ancrage ROM : ${result.anchorsCount}", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = "Inclus : IMPLEMENTATION_ET_PORTAGE_ROM.md, aosp_source_graft/ (Android.bp, device_mk_snippet.mk), magisk_ksu_module/ et ARCHITECTURE_LOGIQUE.md.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         },
         confirmButton = {

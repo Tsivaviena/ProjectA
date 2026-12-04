@@ -158,11 +158,47 @@ private fun DependenciesTab(report: AppAnalysisReport) {
                 lines = listOfNotNull(
                     "Partition : ${report.app.partitionType.label} (${report.app.locationType.label})",
                     "Version : ${report.app.versionName} (${report.app.versionCode})",
+                    "SDK (min/target) : ${report.minSdkVersion ?: "?"} / ${report.targetSdkVersion ?: "?"}",
                     "APK : ${report.app.apkPath}",
                     report.app.sharedUserId?.let { "sharedUserId : $it" },
                     "Composants : ${report.activities.size} activités, ${report.services.size} services, ${report.receivers.size} receivers, ${report.providers.size} providers"
                 )
             )
+        }
+
+        if (report.portReadinessWarnings.isNotEmpty()) {
+            item {
+                SummaryInfoCard(
+                    title = "Prérequis & Vigilance Portage ROM",
+                    lines = report.portReadinessWarnings.map { "• $it" }
+                )
+            }
+        }
+
+        val logicLines = buildList {
+            if (report.oemFrameworkApis.isNotEmpty()) {
+                add("APIs OEM / @hide (${report.oemFrameworkApis.size}) : ${report.oemFrameworkApis.take(8).joinToString(", ")}")
+            }
+            if (report.dexServices.isNotEmpty()) {
+                add("Services Binder : ${report.dexServices.take(8).joinToString(", ")}")
+            }
+            if (report.dexSystemProperties.isNotEmpty()) {
+                add("SystemProperties : ${report.dexSystemProperties.take(8).joinToString(", ")}")
+            }
+            if (report.settingsKeys.isNotEmpty()) {
+                add("Clés Settings : ${report.settingsKeys.take(8).joinToString(", ")}")
+            }
+            if (report.dexNativeMethods.isNotEmpty()) {
+                add("Méthodes JNI Java (${report.dexNativeMethods.size}) : ${report.dexNativeMethods.take(5).joinToString(", ")}")
+            }
+        }
+        if (logicLines.isNotEmpty()) {
+            item {
+                SummaryInfoCard(
+                    title = "Logique interne & Interactions OS",
+                    lines = logicLines
+                )
+            }
         }
 
         item {

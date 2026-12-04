@@ -456,28 +456,35 @@ object SymlinkSafeFileGateway {
         destFile: File,
         useRootFallback: Boolean
     ): Boolean = withContext(Dispatchers.IO) {
-        destFile.parentFile?.mkdirs()
+        val parent = destFile.parentFile
+        parent?.mkdirs()
         val src = File(sourcePath)
         if (src.exists() && src.canRead() && !isSymlinkDirect(src)) {
             return@withContext try {
+                if (destFile.exists()) destFile.delete()
                 src.inputStream().use { input ->
-                    destFile.outputStream().use { output -> input.copyTo(output) }
+                    destFile.outputStream().use { output -> input.copyTo(output, bufferSize = 32 * 1024) }
                 }
-                true
+                destFile.exists() && destFile.length() > 0L
             } catch (_: Exception) {
                 false
             }
         }
         if (!useRootFallback) return@withContext false
+
+        // When destination is writable by the app UID (e.g. /storage/emulated/0/APPPORT or cacheDir),
+        // stream from su stdout into an app-owned FileOutputStream so FUSE/MediaStore visibility never breaks.
+        if (parent != null && parent.exists() && parent.canWrite()) {
+            if (RootBridge.copySuFileTo(sourcePath, destFile)) {
+                return@withContext true
+            }
+        }
+
         val qSrc = RootBridge.shellQuote(sourcePath)
         val qDst = RootBridge.shellQuote(destFile.absolutePath)
-        val qDir = RootBridge.shellQuote(destFile.parentFile?.absolutePath ?: "/sdcard")
-        if (RootBridge.runSuCommand("test ! -L $qSrc && mkdir -p $qDir && cp $qSrc $qDst").exitCode == 0 &&
+        val qDir = RootBridge.shellQuote(parent?.absolutePath ?: "/sdcard")
+        RootBridge.runSuCommand("test ! -L $qSrc && mkdir -p $qDir && cp $qSrc $qDst").exitCode == 0 &&
             destFile.exists() && destFile.length() > 0L
-        ) {
-            return@withContext true
-        }
-        RootBridge.copySuFileTo(sourcePath, destFile)
     }
 
     suspend fun moveFile(

@@ -95,12 +95,13 @@ object RootBridge {
     suspend fun copySuFileTo(
         sourcePath: String,
         destFile: java.io.File,
-        timeoutSec: Long = 45
+        timeoutSec: Long = 120
     ): Boolean = withContext(Dispatchers.IO) {
         val q = shellQuote(sourcePath)
         var process: Process? = null
         try {
             destFile.parentFile?.mkdirs()
+            if (destFile.exists()) destFile.delete()
             process = ProcessBuilder("su", "-c", "test ! -L $q && cat $q").start()
             val errThread = Thread {
                 try {
@@ -111,7 +112,7 @@ object RootBridge {
 
             process.inputStream.use { input ->
                 destFile.outputStream().use { output ->
-                    input.copyTo(output, bufferSize = 16 * 1024)
+                    input.copyTo(output, bufferSize = 32 * 1024)
                 }
             }
             val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
@@ -129,6 +130,29 @@ object RootBridge {
             destFile.delete()
             false
         }
+    }
+
+    suspend fun publishDirectoryToExternalStorage(
+        stagingDir: java.io.File,
+        relativeSubdir: String
+    ): String? = withContext(Dispatchers.IO) {
+        val cleanRel = relativeSubdir.trim('/')
+        val qSrc = shellQuote(stagingDir.absolutePath)
+        val cmd = """
+            if [ -d /data/media/0 ]; then
+                BASE="/data/media/0"
+                OWN=${'$'}(stat -c '%u:%g' /data/media/0 2>/dev/null || echo "1023:1023")
+            else
+                BASE="/storage/emulated/0"
+                OWN=""
+            fi
+            DST="${'$'}BASE/$cleanRel"
+            rm -rf "${'$'}DST" 2>/dev/null
+            mkdir -p "${'$'}DST" && cp -r $qSrc/. "${'$'}DST/" && chmod -R 0775 "${'$'}DST" && { [ -z "${'$'}OWN" ] || chown -R "${'$'}OWN" "${'$'}DST" 2>/dev/null || true; }
+            echo "/storage/emulated/0/$cleanRel"
+        """.trimIndent()
+        val res = runSuCommand(cmd, timeoutSec = 120)
+        if (res.exitCode == 0) res.stdout.lineSequence().lastOrNull()?.trim()?.takeIf { it.isNotBlank() } else null
     }
 
     suspend fun testRootAccess(context: Context): RootStatus {

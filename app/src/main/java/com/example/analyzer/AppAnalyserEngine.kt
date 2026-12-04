@@ -302,11 +302,53 @@ object AppAnalyserEngine {
         )
         val selinuxMatches = lineMatches.filter { it.category == "SELinux" }
 
-        // 6. Build Quasi-Source preview list (Manifest, res/xml/*, DEX, ELF, JAR, Configs)
-        val quasiFiles = buildQuasiSourceFiles(app, manifest, decodedResXmls, dexResults, nativeDeps, jarDeps, lineMatches)
+        val oemApis = dexResults.flatMap { it.detectedOemApis }.distinct().sorted()
+        val settingsKeys = dexResults.flatMap { it.detectedSettingsKeys }.distinct().sorted()
+        val dexServices = dexResults.flatMap { it.detectedServices }.distinct().sorted()
+        val dexSysProps = dexResults.flatMap { it.detectedSystemProperties }.distinct().sorted()
+        val dexNativeMethods = dexResults.flatMap { it.detectedNativeMethods }.distinct()
+        val dexAuthorities = dexResults.flatMap { it.detectedAuthorities }.distinct().sorted()
+        val dexIntentActions = dexResults.flatMap { it.detectedIntentActions }.distinct().sorted()
+
+        val portWarnings = buildList {
+            if (manifest.sharedUserId == "android.uid.system") {
+                add("CRITIQUE : sharedUserId=\"android.uid.system\" exige la signature platform de la ROM cible (ou certificate: \"platform\" dans Android.bp).")
+            } else if (!manifest.sharedUserId.isNullOrBlank()) {
+                add("ATTENTION : sharedUserId=\"${manifest.sharedUserId}\" exige la même clé de signature que les paquets partageant cet UID.")
+            }
+            val oemPrefixes = oemApis.map { it.split('.').take(2).joinToString(".") }.distinct()
+            if (oemPrefixes.isNotEmpty()) {
+                add("APIs OEM / @hide détectées (${oemPrefixes.joinToString(", ")}) : vérifiez que la ROM cible contient ces classes framework ou créez un shim/jar.")
+            }
+            val unresolvedSos = nativeDeps.filter { !it.isResolved }
+            if (unresolvedSos.isNotEmpty()) {
+                add("${unresolvedSos.size} bibliothèque(s) native(s) DT_NEEDED non trouvée(s) dans la partition actuelle (${unresolvedSos.take(5).joinToString { it.name }}).")
+            }
+            val unresolvedJars = jarDeps.filter { it.isRequired && !it.isResolved }
+            if (unresolvedJars.isNotEmpty()) {
+                add("${unresolvedJars.size} bibliothèque(s) JAR obligatoire(s) introuvable(s) localement (${unresolvedJars.joinToString { it.name }}).")
+            }
+            if (!app.hasDex) {
+                add("Aucun classes.dex interne : APK possiblement odexé (.odex/.vdex requis avec l'APK, sinon déodexage nécessaire pour une autre version d'Android).")
+            }
+        }
+
+        // 6. Build Quasi-Source preview list (Architecture guide, Manifest, res/xml/*, DEX, ELF, JAR, Configs)
+        val quasiFiles = buildQuasiSourceFiles(
+            app = app,
+            manifest = manifest,
+            decodedResXmls = decodedResXmls,
+            dexResults = dexResults,
+            nativeDeps = nativeDeps,
+            jarDeps = jarDeps,
+            lineMatches = lineMatches,
+            oemApis = oemApis,
+            settingsKeys = settingsKeys,
+            portWarnings = portWarnings
+        )
 
         // 7. Build Grafting Anchors for porting to another Custom ROM
-        val graftingAnchors = buildGraftingAnchors(app, manifest, dexResults, nativeDeps, jarDeps, lineMatches)
+        val graftingAnchors = buildGraftingAnchors(app, manifest, dexResults, nativeDeps, jarDeps, lineMatches, oemApis)
 
         // 8. Build Anti-Bootloop Debloat Impact Report
         val impactReport = computeDebloatImpact(app, index, relatedApks, lineMatches)
@@ -327,7 +369,19 @@ object AppAnalyserEngine {
             configLineMatches = lineMatches,
             quasiSourceFiles = quasiFiles,
             graftingAnchors = graftingAnchors,
-            impactReport = impactReport
+            impactReport = impactReport,
+            oemFrameworkApis = oemApis,
+            settingsKeys = settingsKeys,
+            dexServices = dexServices,
+            dexSystemProperties = dexSysProps,
+            dexNativeMethods = dexNativeMethods,
+            dexAuthorities = dexAuthorities,
+            dexIntentActions = dexIntentActions,
+            portReadinessWarnings = portWarnings,
+            usesFeatures = manifest.usesFeatures,
+            metaData = manifest.metaData,
+            minSdkVersion = manifest.minSdkVersion,
+            targetSdkVersion = manifest.targetSdkVersion
         )
     }
 
@@ -431,9 +485,85 @@ object AppAnalyserEngine {
         dexResults: List<com.example.parser.DexInspectionResult>,
         nativeDeps: List<NativeLibDependency>,
         jarDeps: List<JarDependency>,
-        lineMatches: List<ConfigLineMatch>
+        lineMatches: List<ConfigLineMatch>,
+        oemApis: List<String>,
+        settingsKeys: List<String>,
+        portWarnings: List<String>
     ): List<QuasiSourceFile> {
         val files = mutableListOf<QuasiSourceFile>()
+
+        val archDoc = buildString {
+            appendLine("# Architecture & Logique d'implémentation — ${app.appName}")
+            appendLine("Package : ${app.packageName} | Partition : ${app.partitionType.label} (${app.locationType.label})")
+            appendLine()
+            if (portWarnings.isNotEmpty()) {
+                appendLine("## Points de vigilance pour portage Custom ROM")
+                portWarnings.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            appendLine("## Points d'entrée & Composants Android")
+            appendLine("- Activities (${manifest.activities.size}) : ${manifest.activities.take(15).joinToString(", ").ifEmpty { "aucune" }}")
+            appendLine("- Services (${manifest.services.size})   : ${manifest.services.take(15).joinToString(", ").ifEmpty { "aucun" }}")
+            appendLine("- Receivers (${manifest.receivers.size})  : ${manifest.receivers.take(15).joinToString(", ").ifEmpty { "aucun" }}")
+            appendLine("- Providers (${manifest.providers.size})  : ${manifest.providers.take(15).joinToString(", ").ifEmpty { "aucun" }}")
+            if (manifest.intentActions.isNotEmpty()) {
+                appendLine("- Déclencheurs Intent : ${manifest.intentActions.take(20).joinToString(", ")}")
+            }
+            if (manifest.providerAuthorities.isNotEmpty()) {
+                appendLine("- ContentAuthorities  : ${manifest.providerAuthorities.joinToString(", ")}")
+            }
+            appendLine()
+            if (oemApis.isNotEmpty()) {
+                appendLine("## APIs OEM / Cachées / HAL requises dans le code DEX (${oemApis.size})")
+                oemApis.take(80).forEach { appendLine("- $it") }
+                appendLine()
+            }
+            val allServices = dexResults.flatMap { it.detectedServices }.distinct()
+            if (allServices.isNotEmpty()) {
+                appendLine("## Services Système & Binder / ServiceManager appelés")
+                allServices.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            val allProps = dexResults.flatMap { it.detectedSystemProperties }.distinct()
+            if (allProps.isNotEmpty()) {
+                appendLine("## Propriétés Système (SystemProperties / build.prop) lues")
+                allProps.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            if (settingsKeys.isNotEmpty()) {
+                appendLine("## Clés Android Settings (System/Secure/Global)")
+                settingsKeys.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            val nativeMethods = dexResults.flatMap { it.detectedNativeMethods }.distinct()
+            if (nativeMethods.isNotEmpty()) {
+                appendLine("## Fonctions Java 'native' (pont vers JNI .so)")
+                nativeMethods.forEach { appendLine("- $it") }
+            }
+        }
+        files.add(
+            QuasiSourceFile(
+                relativePath = "ARCHITECTURE_LOGIQUE.md",
+                kind = "Architecture & Logique ROM",
+                previewContent = archDoc.lines().take(24).joinToString("\n"),
+                fullContent = archDoc
+            )
+        )
+
+        if (oemApis.isNotEmpty()) {
+            val oemText = buildString {
+                appendLine("# APIs OEM / Vendor / @hide détectées dans le bytecode DEX de ${app.packageName}")
+                oemApis.forEach { appendLine(it) }
+            }
+            files.add(
+                QuasiSourceFile(
+                    relativePath = "oem_framework_apis.txt",
+                    kind = "APIs Framework / OEM",
+                    previewContent = oemText.lines().take(24).joinToString("\n"),
+                    fullContent = oemText
+                )
+            )
+        }
 
         files.add(
             QuasiSourceFile(
@@ -584,7 +714,8 @@ object AppAnalyserEngine {
         dexResults: List<com.example.parser.DexInspectionResult>,
         nativeDeps: List<NativeLibDependency>,
         jarDeps: List<JarDependency>,
-        lineMatches: List<ConfigLineMatch>
+        lineMatches: List<ConfigLineMatch>,
+        oemApis: List<String>
     ): List<GraftingAnchor> {
         val anchors = mutableListOf<GraftingAnchor>()
         val moduleName = app.appDirPath.substringAfterLast('/')
@@ -735,6 +866,37 @@ object AppAnalyserEngine {
                     targetPath = "$partitionSub/etc/init/ & $partitionSub/build.prop",
                     snippet = rcPropSnippet,
                     notes = "Services init et propriétés système utilisés par l'application lors de son exécution."
+                )
+            )
+        }
+
+        if (manifest.usesNativeLibraries.isNotEmpty() || manifest.usesOptionalNativeLibraries.isNotEmpty()) {
+            val pubLibsSnippet = (manifest.usesNativeLibraries + manifest.usesOptionalNativeLibraries)
+                .distinct()
+                .joinToString("\n") { if (it.endsWith(".so")) it else "lib$it.so" }
+            anchors.add(
+                GraftingAnchor(
+                    title = "Déclaration Native Public Libraries",
+                    category = "Linker Namespace",
+                    targetPath = "$partitionSub/etc/public.libraries-$moduleName.txt",
+                    snippet = pubLibsSnippet,
+                    notes = "Requis sous Android 12+ lorsque l'app déclare <uses-native-library> pour autoriser le linker à charger des .so système/vendor."
+                )
+            )
+        }
+
+        if (oemApis.isNotEmpty()) {
+            val oemPrefixes = oemApis.groupBy { it.split('.').take(2).joinToString(".") }
+            val oemSnippet = oemPrefixes.entries.joinToString("\n") { (prefix, list) ->
+                "$prefix.*  (${list.size} références — ex: ${list.first()})"
+            }
+            anchors.add(
+                GraftingAnchor(
+                    title = "Compatibilité APIs OEM / Framework cible",
+                    category = "Portage OEM",
+                    targetPath = "framework/ (bootclasspath ou libs)",
+                    snippet = oemSnippet,
+                    notes = "Si la Custom ROM cible ne possède pas ces classes OEM, incluez le JAR OEM associé dans uses_libs ou créez un shim Java."
                 )
             )
         }

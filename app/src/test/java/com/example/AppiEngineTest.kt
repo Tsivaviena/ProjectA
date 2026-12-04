@@ -1,12 +1,21 @@
 package com.example
 
+import com.example.analyzer.AppAnalyserEngine
+import com.example.analyzer.PartitionIndex
 import com.example.debloat.XmlPatchResult
 import com.example.debloat.XmlSmartPatcher
+import com.example.extractor.AppExtractor
+import com.example.model.AccessMode
+import com.example.model.AppLocationType
+import com.example.model.PartitionSource
 import com.example.model.PartitionType
+import com.example.model.ScannedApp
+import com.example.parser.DexDisassembler
 import com.example.parser.ElfInspector
 import com.example.system.PartitionDetector
 import com.example.system.PathConfinement
 import com.example.system.SymlinkSafeFileGateway
+import com.example.system.WalkNode
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,6 +25,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -182,5 +192,189 @@ class AppiEngineTest {
         assertFalse(PathConfinement.isValidAbsolutePath("relative/path"))
         assertFalse(PathConfinement.isValidAbsolutePath("/data/../etc"))
         assertTrue(PathConfinement.isValidAbsolutePath("/data/local/tmp"))
+    }
+
+    @Test
+    fun `dex disassembler detects oem apis and properties and services`() {
+        val dexBytes = buildMinimalDex(
+            strings = listOf(
+                "Lcom/qualcomm/qti/HardwareBridge;",
+                "Landroid/os/SystemProperties;",
+                "com.qualcomm.qti.CameraPostProcService",
+                "persist.vendor.camera.aux.packagelist",
+                "liboemcam_jni.so"
+            ),
+            typeStringIndices = listOf(0, 1)
+        )
+
+        val res = DexDisassembler.inspect(dexBytes)
+        assertTrue(res.isValidDex)
+        assertTrue(res.detectedOemApis.contains("com.qualcomm.qti.HardwareBridge"))
+        assertTrue(res.detectedOemApis.contains("android.os.SystemProperties"))
+        assertTrue(res.detectedSystemProperties.contains("persist.vendor.camera.aux.packagelist"))
+        assertTrue(res.detectedNativeLibs.contains("liboemcam_jni.so"))
+        assertTrue(res.detectedServices.contains("com.qualcomm.qti.CameraPostProcService"))
+    }
+
+    @Test
+    fun `app extractor exports verified non-empty apk plus aosp graft, magisk module, and porting guide`() = runTest {
+        val partRoot = tempFolder.newFolder("product")
+        val appDir = File(partRoot, "priv-app/OemCamera").apply { mkdirs() }
+        val apkFile = File(appDir, "OemCamera.apk")
+
+        val elf64 = ByteArray(64).apply {
+            this[0] = 0x7F
+            this[1] = 'E'.code.toByte()
+            this[2] = 'L'.code.toByte()
+            this[3] = 'F'.code.toByte()
+            this[4] = 2
+            this[5] = 1
+            ByteBuffer.wrap(this).order(ByteOrder.LITTLE_ENDIAN).putShort(18, 0x00B7.toShort())
+        }
+        val dexBytes = buildMinimalDex(
+            strings = listOf(
+                "Lcom/qualcomm/qti/CamExtension;",
+                "Landroid/os/SystemProperties;",
+                "persist.vendor.cam.hal3",
+                "libcam_algo.so"
+            ),
+            typeStringIndices = listOf(0, 1)
+        )
+
+        ZipOutputStream(FileOutputStream(apkFile)).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("<manifest package=\"com.oem.camera\"/>".toByteArray())
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write(dexBytes)
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("lib/arm64-v8a/libcam_algo.so"))
+            zos.write(elf64)
+            zos.closeEntry()
+        }
+
+        val extLib = File(partRoot, "lib64/libext_algo.so").apply {
+            parentFile?.mkdirs()
+            writeBytes(elf64)
+        }
+        val extPerm = File(partRoot, "etc/permissions/privapp-permissions-oemcamera.xml").apply {
+            parentFile?.mkdirs()
+            writeText("<permissions><privapp-permissions package=\"com.oem.camera\"/></permissions>")
+        }
+
+        val scannedApp = ScannedApp(
+            id = "app_1",
+            sourceId = "src_1",
+            partitionPath = partRoot.absolutePath,
+            partitionType = PartitionType.PRODUCT,
+            locationType = AppLocationType.PRIV_APP,
+            appName = "OemCamera",
+            packageName = "com.oem.camera",
+            versionName = "2.1.0",
+            versionCode = 210L,
+            apkPath = apkFile.absolutePath,
+            appDirPath = appDir.absolutePath,
+            sharedUserId = "android.uid.system",
+            sizeBytes = apkFile.length(),
+            usesLibraries = emptyList(),
+            usesOptionalLibraries = emptyList(),
+            usesPermissions = listOf("android.permission.CAMERA", "android.permission.WRITE_SECURE_SETTINGS"),
+            isSystemProtected = false,
+            hasDex = true,
+            abiDirs = listOf("arm64-v8a"),
+            adjacentArtifacts = emptyList()
+        )
+
+        val index = PartitionIndex(
+            sources = listOf(
+                PartitionSource(
+                    id = "src_1",
+                    path = partRoot.absolutePath,
+                    partitionType = PartitionType.PRODUCT,
+                    detectionReason = "Test",
+                    accessMode = AccessMode.DIRECT
+                )
+            ),
+            apps = listOf(scannedApp),
+            allFilesBySource = mapOf(
+                "src_1" to listOf(
+                    WalkNode(extLib.absolutePath, "lib64/libext_algo.so", extLib.name, extLib.length()),
+                    WalkNode(extPerm.absolutePath, "etc/permissions/${extPerm.name}", extPerm.name, extPerm.length())
+                )
+            ),
+            totalSkippedSymlinks = 0
+        )
+
+        val report = AppAnalyserEngine.analyze(
+            app = scannedApp,
+            index = index,
+            rootGranted = false,
+            tempDir = tempFolder.root
+        )
+        val outDir = tempFolder.newFolder("extract_target")
+        val res = AppExtractor.extractToDirectory(
+            workOutDir = outDir,
+            tempDir = tempFolder.root,
+            app = scannedApp,
+            report = report,
+            useRoot = false
+        )
+
+        assertTrue("Extraction failed: ${res.exceptionOrNull()?.stackTraceToString()}", res.isSuccess)
+        val ok = res.getOrThrow()
+        assertTrue(ok.apkSizeBytes > 0L)
+        assertTrue(File(ok.apkFilePath).exists())
+        assertTrue(File(outDir, "raw/apk_unpacked/classes.dex").exists())
+        assertTrue(File(outDir, "aosp_source_graft/OemCamera/Android.bp").exists())
+        assertTrue(File(outDir, "aosp_source_graft/device_mk_snippet.mk").exists())
+        assertTrue(File(outDir, "magisk_ksu_module/module.prop").exists())
+        assertTrue(File(outDir, "magisk_ksu_module/system/product/priv-app/OemCamera/OemCamera.apk").exists())
+        assertTrue(File(outDir, "unpacked_quasi_source/ARCHITECTURE_LOGIQUE.md").exists())
+
+        val guide = File(outDir, "IMPLEMENTATION_ET_PORTAGE_ROM.md").readText()
+        assertTrue(guide.contains("com.qualcomm.qti.CamExtension"))
+        assertTrue(guide.contains("android.uid.system"))
+        assertTrue(guide.contains("Option A"))
+        assertTrue(guide.contains("Option B"))
+    }
+
+    private fun buildMinimalDex(strings: List<String>, typeStringIndices: List<Int>): ByteArray {
+        val stringData = ByteArrayOutputStream()
+        val stringOffsets = IntArray(strings.size)
+        val headerSize = 112
+        val stringIdsOffset = headerSize
+        val typeIdsOffset = stringIdsOffset + strings.size * 4
+        val dataStart = typeIdsOffset + typeStringIndices.size * 4
+
+        strings.forEachIndexed { i, str ->
+            stringOffsets[i] = dataStart + stringData.size()
+            val utf8 = str.toByteArray(Charsets.UTF_8)
+            stringData.write(utf8.size)
+            stringData.write(utf8)
+            stringData.write(0)
+        }
+
+        val totalSize = dataStart + stringData.size()
+        val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("dex\n035\u0000".toByteArray(Charsets.US_ASCII))
+        buf.putInt(32, totalSize)
+        buf.putInt(36, headerSize)
+        buf.putInt(40, 0x12345678)
+        buf.putInt(56, strings.size)
+        buf.putInt(60, stringIdsOffset)
+        buf.putInt(64, typeStringIndices.size)
+        buf.putInt(68, typeIdsOffset)
+
+        strings.indices.forEach { i ->
+            buf.putInt(stringIdsOffset + i * 4, stringOffsets[i])
+        }
+        typeStringIndices.forEachIndexed { idx, strIdx ->
+            buf.putInt(typeIdsOffset + idx * 4, strIdx)
+        }
+        buf.position(dataStart)
+        buf.put(stringData.toByteArray())
+        return buf.array()
     }
 }
