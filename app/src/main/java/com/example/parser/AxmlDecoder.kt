@@ -52,7 +52,10 @@ object AxmlDecoder {
     private const val TYPE_INT_HEX = 0x11
     private const val TYPE_INT_BOOLEAN = 0x12
 
-    fun parseManifest(bytes: ByteArray): DecodedManifest {
+    fun parseManifest(
+        bytes: ByteArray,
+        resourceNames: Map<Int, String> = emptyMap()
+    ): DecodedManifest {
         if (bytes.size < 8) {
             val plain = bytes.toString(Charsets.UTF_8)
             if (plain.trimStart().startsWith("<")) {
@@ -168,7 +171,7 @@ object AxmlDecoder {
                                 val aPrefix = aNs?.let { namespaces[it] }
                                 val displayAttrName = if (!aPrefix.isNullOrEmpty()) "$aPrefix:$aName" else aName
 
-                                val valueStr = formatAttrValue(aDataType, aData, aRawValIdx, strings)
+                                val valueStr = formatAttrValue(aDataType, aData, aRawValIdx, strings, resourceNames)
                                 attrs[aName] = valueStr
                                 xmlBuilder.append("\n").append("  ".repeat(indent + 1))
                                     .append(displayAttrName).append("=\"").append(escapeXml(valueStr)).append("\"")
@@ -369,14 +372,15 @@ object AxmlDecoder {
         type: Int,
         data: Int,
         rawStringIdx: Int,
-        strings: List<String>
+        strings: List<String>,
+        resourceNames: Map<Int, String>
     ): String {
         if (rawStringIdx >= 0 && rawStringIdx < strings.size) {
             return strings[rawStringIdx]
         }
         return when (type) {
             TYPE_STRING -> strings.getOrNull(data) ?: ""
-            TYPE_REFERENCE -> "@0x${data.toUInt().toString(16).padStart(8, '0')}"
+            TYPE_REFERENCE -> resourceNames[data] ?: "@0x${data.toUInt().toString(16).padStart(8, '0')}"
             TYPE_INT_DEC -> data.toString()
             TYPE_INT_HEX -> "0x${data.toUInt().toString(16)}"
             TYPE_INT_BOOLEAN -> if (data != 0) "true" else "false"

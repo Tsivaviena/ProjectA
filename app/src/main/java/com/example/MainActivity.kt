@@ -33,6 +33,7 @@ import com.example.system.RootBridge
 import com.example.ui.AppiViewModel
 import com.example.ui.components.DebloatConfirmDialog
 import com.example.ui.components.DirectoryPickerSheet
+import com.example.ui.components.ExtractionErrorDialog
 import com.example.ui.components.ExtractionResultDialog
 import com.example.ui.screens.AnalyserScreen
 import com.example.ui.screens.HomeScreen
@@ -159,6 +160,8 @@ fun AppiRoot(viewModel: AppiViewModel = viewModel()) {
                     if (report != null) {
                         AnalyserScreen(
                             report = report,
+                            isExtracting = state.isExtracting,
+                            extractProgress = state.extractProgress,
                             onBack = { navController.popBackStack() },
                             onDebloat = { viewModel.prepareDebloat(report.app) },
                             onExtract = { viewModel.extractApp(report.app) },
@@ -226,6 +229,13 @@ fun AppiRoot(viewModel: AppiViewModel = viewModel()) {
                 ExtractionResultDialog(
                     result = result,
                     onDismiss = { viewModel.dismissExtractionResult() }
+                )
+            }
+
+            state.extractionError?.let { errorMsg ->
+                ExtractionErrorDialog(
+                    errorMessage = errorMsg,
+                    onDismiss = { viewModel.dismissExtractionError() }
                 )
             }
         }

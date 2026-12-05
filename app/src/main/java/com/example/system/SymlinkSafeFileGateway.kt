@@ -455,36 +455,57 @@ object SymlinkSafeFileGateway {
         sourcePath: String,
         destFile: File,
         useRootFallback: Boolean
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = copyFileToWithDiagnostic(sourcePath, destFile, useRootFallback).first
+
+    suspend fun copyFileToWithDiagnostic(
+        sourcePath: String,
+        destFile: File,
+        useRootFallback: Boolean
+    ): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
         val parent = destFile.parentFile
         parent?.mkdirs()
         val src = File(sourcePath)
-        if (src.exists() && src.canRead() && !isSymlinkDirect(src)) {
-            return@withContext try {
+        if (src.exists() && isSymlinkDirect(src)) {
+            return@withContext false to "Lien symbolique ignoré : $sourcePath"
+        }
+        var directErr: String? = null
+        if (src.exists() && src.canRead()) {
+            val ok = try {
                 if (destFile.exists()) destFile.delete()
                 src.inputStream().use { input ->
                     destFile.outputStream().use { output -> input.copyTo(output, bufferSize = 32 * 1024) }
                 }
                 destFile.exists() && destFile.length() > 0L
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                directErr = e.localizedMessage ?: "Erreur lecture/écriture directe"
                 false
             }
-        }
-        if (!useRootFallback) return@withContext false
-
-        // When destination is writable by the app UID (e.g. /storage/emulated/0/APPPORT or cacheDir),
-        // stream from su stdout into an app-owned FileOutputStream so FUSE/MediaStore visibility never breaks.
-        if (parent != null && parent.exists() && parent.canWrite()) {
-            if (RootBridge.copySuFileTo(sourcePath, destFile)) {
-                return@withContext true
+            if (ok) return@withContext true to null
+        } else {
+            directErr = when {
+                !src.exists() -> "Fichier introuvable ou inaccessible directement"
+                else -> "Permission de lecture directe refusée"
             }
+        }
+        if (!useRootFallback) return@withContext false to "$directErr (Root su désactivé)"
+
+        if (parent != null && parent.exists() && parent.canWrite()) {
+            val (suOk, suErr) = RootBridge.copySuFileDetailed(sourcePath, destFile)
+            if (suOk) return@withContext true to null
+            directErr = suErr ?: directErr
         }
 
         val qSrc = RootBridge.shellQuote(sourcePath)
         val qDst = RootBridge.shellQuote(destFile.absolutePath)
         val qDir = RootBridge.shellQuote(parent?.absolutePath ?: "/sdcard")
-        RootBridge.runSuCommand("test ! -L $qSrc && mkdir -p $qDir && cp $qSrc $qDst").exitCode == 0 &&
-            destFile.exists() && destFile.length() > 0L
+        val cpRes = RootBridge.runSuCommand("test ! -L $qSrc && mkdir -p $qDir && cp $qSrc $qDst")
+        val ok = cpRes.exitCode == 0 && destFile.exists() && destFile.length() > 0L
+        if (ok) {
+            true to null
+        } else {
+            val cpDetail = cpRes.stderr.ifBlank { cpRes.stdout }.ifBlank { "cp exit=${cpRes.exitCode}" }
+            false to listOfNotNull(directErr, cpDetail).distinct().joinToString(" | ")
+        }
     }
 
     suspend fun moveFile(

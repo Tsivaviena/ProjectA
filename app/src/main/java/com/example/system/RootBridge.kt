@@ -96,63 +96,110 @@ object RootBridge {
         sourcePath: String,
         destFile: java.io.File,
         timeoutSec: Long = 120
-    ): Boolean = withContext(Dispatchers.IO) {
-        val q = shellQuote(sourcePath)
-        var process: Process? = null
-        try {
-            destFile.parentFile?.mkdirs()
-            if (destFile.exists()) destFile.delete()
-            process = ProcessBuilder("su", "-c", "test ! -L $q && cat $q").start()
-            val errThread = Thread {
-                try {
-                    process.errorStream.use { it.readBytes() }
-                } catch (_: Exception) {
-                }
-            }.apply { isDaemon = true; start() }
+    ): Boolean = copySuFileDetailed(sourcePath, destFile, timeoutSec).first
 
-            process.inputStream.use { input ->
-                destFile.outputStream().use { output ->
-                    input.copyTo(output, bufferSize = 32 * 1024)
+    suspend fun copySuFileDetailed(
+        sourcePath: String,
+        destFile: java.io.File,
+        timeoutSec: Long = 120
+    ): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
+        val q = shellQuote(sourcePath)
+        val attempts = listOf(
+            arrayOf("su", "-c", "test ! -L $q && test -f $q && cat $q"),
+            arrayOf("su", "--mount-master", "-c", "test ! -L $q && test -f $q && cat $q")
+        )
+        var lastErr: String? = null
+        for (cmdArgs in attempts) {
+            var process: Process? = null
+            try {
+                destFile.parentFile?.mkdirs()
+                if (destFile.exists()) destFile.delete()
+                process = ProcessBuilder(*cmdArgs).start()
+                val errBuffer = ByteArrayOutputStream()
+                val errThread = Thread {
+                    try {
+                        process.errorStream.use { it.copyTo(errBuffer) }
+                    } catch (_: Exception) {
+                    }
+                }.apply { isDaemon = true; start() }
+
+                process.inputStream.use { input ->
+                    destFile.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
                 }
-            }
-            val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
-            errThread.join(500)
-            if (!finished) {
-                process.destroyForcibly()
+                val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
+                errThread.join(1000)
+                if (!finished) {
+                    process.destroyForcibly()
+                    destFile.delete()
+                    lastErr = "Timeout su (${timeoutSec}s) lors de la lecture de $sourcePath"
+                    continue
+                }
+                val code = process.exitValue()
+                val errText = errBuffer.toString(Charsets.UTF_8.name()).trim()
+                if (code == 0 && destFile.exists() && destFile.length() > 0L) {
+                    return@withContext true to null
+                }
+                val len = if (destFile.exists()) destFile.length() else -1L
                 destFile.delete()
-                return@withContext false
+                lastErr = "su(${cmdArgs[1]}) exit=$code size=$len${if (errText.isNotBlank()) " : $errText" else ""}"
+            } catch (e: Exception) {
+                process?.destroyForcibly()
+                destFile.delete()
+                lastErr = e.localizedMessage ?: "Erreur d'exécution su"
             }
-            val ok = process.exitValue() == 0 && destFile.exists() && destFile.length() > 0L
-            if (!ok) destFile.delete()
-            ok
-        } catch (_: Exception) {
-            process?.destroyForcibly()
-            destFile.delete()
-            false
         }
+        false to (lastErr ?: "Échec su inconnu pour $sourcePath")
     }
 
     suspend fun publishDirectoryToExternalStorage(
         stagingDir: java.io.File,
         relativeSubdir: String
-    ): String? = withContext(Dispatchers.IO) {
+    ): String? = publishDirectoryDetailed(stagingDir, relativeSubdir).getOrNull()
+
+    suspend fun publishDirectoryDetailed(
+        stagingDir: java.io.File,
+        relativeSubdir: String
+    ): Result<String> = withContext(Dispatchers.IO) {
         val cleanRel = relativeSubdir.trim('/')
         val qSrc = shellQuote(stagingDir.absolutePath)
+        val qRel = shellQuote(cleanRel)
         val cmd = """
-            if [ -d /data/media/0 ]; then
-                BASE="/data/media/0"
-                OWN=${'$'}(stat -c '%u:%g' /data/media/0 2>/dev/null || echo "1023:1023")
-            else
-                BASE="/storage/emulated/0"
-                OWN=""
+            DST=""
+            OWN=""
+            for CANDIDATE in "/data/media/0" "/storage/emulated/0" "/sdcard"; do
+                if [ -d "${'$'}CANDIDATE" ]; then
+                    TRY_DST="${'$'}CANDIDATE/$cleanRel"
+                    if mkdir -p "${'$'}TRY_DST" 2>/dev/null; then
+                        DST="${'$'}TRY_DST"
+                        if [ "${'$'}CANDIDATE" = "/data/media/0" ]; then
+                            OWN=${'$'}(stat -c '%u:%g' /data/media/0 2>/dev/null || echo "1023:1023")
+                        fi
+                        break
+                    fi
+                fi
+            done
+            if [ -z "${'$'}DST" ]; then
+                echo "AUCUN_POINT_MONTAGE_EXTERNE_ACCESSIBLE" >&2
+                exit 2
             fi
-            DST="${'$'}BASE/$cleanRel"
-            rm -rf "${'$'}DST" 2>/dev/null
-            mkdir -p "${'$'}DST" && cp -r $qSrc/. "${'$'}DST/" && chmod -R 0775 "${'$'}DST" && { [ -z "${'$'}OWN" ] || chown -R "${'$'}OWN" "${'$'}DST" 2>/dev/null || true; }
-            echo "/storage/emulated/0/$cleanRel"
+            rm -rf "${'$'}DST" 2>/dev/null || true
+            mkdir -p "${'$'}DST" || { echo "MKDIR_ECHEC:${'$'}DST" >&2; exit 3; }
+            cp -rf $qSrc/. "${'$'}DST/" 2>/dev/null || cp -r $qSrc/. "${'$'}DST/" || { echo "CP_ECHEC:${'$'}DST" >&2; exit 4; }
+            chmod -R u+rwX,go+rX "${'$'}DST" 2>/dev/null || true
+            { [ -z "${'$'}OWN" ] || chown -R "${'$'}OWN" "${'$'}DST" 2>/dev/null || true; }
+            echo "/storage/emulated/0/"$qRel
         """.trimIndent()
-        val res = runSuCommand(cmd, timeoutSec = 120)
-        if (res.exitCode == 0) res.stdout.lineSequence().lastOrNull()?.trim()?.takeIf { it.isNotBlank() } else null
+        val res = runSuCommand(cmd, timeoutSec = 240)
+        if (res.exitCode == 0) {
+            val outPath = res.stdout.lineSequence().lastOrNull()?.trim()?.takeIf { it.isNotBlank() }
+                ?: "/storage/emulated/0/$cleanRel"
+            Result.success(outPath)
+        } else {
+            val detail = res.stderr.ifBlank { res.stdout }.ifBlank { "exit=${res.exitCode}" }
+            Result.failure(IllegalStateException("Publication Root vers /sdcard/$cleanRel impossible ($detail)"))
+        }
     }
 
     suspend fun testRootAccess(context: Context): RootStatus {

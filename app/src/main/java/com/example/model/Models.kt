@@ -183,7 +183,12 @@ data class ExtractionResult(
     val anchorsCount: Int,
     val summaryPath: String,
     val apkFilePath: String = "",
-    val apkSizeBytes: Long = 0L
+    val apkSizeBytes: Long = 0L,
+    val decompiledClassesCount: Int = 0,
+    val disassembledNativeLibsCount: Int = 0,
+    val frameworkCorrelationsCount: Int = 0,
+    val diagnosticsCount: Int = 0,
+    val diagnosticsPreview: List<String> = emptyList()
 )
 
 data class FileEntry(

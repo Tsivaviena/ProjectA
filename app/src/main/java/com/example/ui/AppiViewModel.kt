@@ -81,6 +81,7 @@ data class AppiUiState(
     val isExtracting: Boolean = false,
     val extractProgress: String = "",
     val extractionResult: ExtractionResult? = null,
+    val extractionError: String? = null,
     val quarantineEntries: List<QuarantineEntry> = emptyList(),
     val statusMessage: String? = null
 ) {
@@ -643,7 +644,7 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isExtracting = false,
                         extractProgress = "",
-                        statusMessage = "Erreur extraction : ${err.localizedMessage ?: "inconnue"}"
+                        extractionError = err.localizedMessage ?: err.javaClass.simpleName
                     )
                 }
             }
@@ -652,6 +653,10 @@ class AppiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissExtractionResult() {
         _uiState.update { it.copy(extractionResult = null) }
+    }
+
+    fun dismissExtractionError() {
+        _uiState.update { it.copy(extractionError = null) }
     }
 
     fun showMessage(message: String) {

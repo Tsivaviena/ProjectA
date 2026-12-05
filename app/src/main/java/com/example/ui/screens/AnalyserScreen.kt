@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +30,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PrimaryScrollableTabRow
@@ -58,6 +60,8 @@ import com.example.model.AppAnalysisReport
 @Composable
 fun AnalyserScreen(
     report: AppAnalysisReport,
+    isExtracting: Boolean = false,
+    extractProgress: String = "",
     onBack: () -> Unit,
     onDebloat: () -> Unit,
     onExtract: () -> Unit,
@@ -125,6 +129,22 @@ fun AnalyserScreen(
                             onClick = { selectedTab = idx },
                             text = { Text(title) },
                             modifier = Modifier.testTag("analyser_tab_$idx")
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = isExtracting) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = extractProgress.ifBlank { "Extraction complète en cours…" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }

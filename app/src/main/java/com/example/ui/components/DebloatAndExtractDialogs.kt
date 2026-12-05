@@ -173,7 +173,7 @@ fun ExtractionResultDialog(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = StatusSafe)
                 Spacer(Modifier.width(8.dp))
-                Text("Extraction terminée")
+                Text("Extraction & Décompilation terminées")
             }
         },
         text = {
@@ -182,7 +182,7 @@ fun ExtractionResultDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "${result.app.appName} (${result.app.packageName}) a été extrait avec l'APK, ses dépendances et ses kits de portage ROM.",
+                    text = "${result.app.appName} (${result.app.packageName}) a été extrait, décompilé à plat et désassemblé pour portage ROM.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Surface(
@@ -199,11 +199,42 @@ fun ExtractionResultDialog(
                 val apkName = result.apkFilePath.substringAfterLast('/').ifBlank { "${result.app.appName}.apk" }
                 val sizeMb = String.format("%.2f Mo", result.apkSizeBytes / (1024.0 * 1024.0))
                 Text("• APK principal vérifié : $apkName ($sizeMb)", style = MaterialTheme.typography.bodyMedium)
-                Text("• Fichiers bruts & déballés : ${result.rawFilesCount}", style = MaterialTheme.typography.bodyMedium)
-                Text("• Fichiers quasi-code source : ${result.quasiSourceCount}", style = MaterialTheme.typography.bodyMedium)
-                Text("• Points d'ancrage ROM : ${result.anchorsCount}", style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    text = "Inclus : IMPLEMENTATION_ET_PORTAGE_ROM.md, aosp_source_graft/ (Android.bp, device_mk_snippet.mk), magisk_ksu_module/ et ARCHITECTURE_LOGIQUE.md.",
+                    "• Classes DEX décompilées (pseudo-Java + Smali) : ${result.decompiledClassesCount}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "• Libs natives .so désassemblées (ASM + pseudo-C) : ${result.disassembledNativeLibsCount}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "• Corrélations Framework / JARs ROM : ${result.frameworkCorrelationsCount}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text("• Fichiers bruts & déballés : ${result.rawFilesCount}", style = MaterialTheme.typography.bodyMedium)
+                Text("• Points d'ancrage ROM : ${result.anchorsCount}", style = MaterialTheme.typography.bodyMedium)
+
+                if (result.diagnosticsCount > 0) {
+                    Surface(
+                        color = StatusWarning.copy(alpha = 0.12f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "${result.diagnosticsCount} avertissement(s) non bloquant(s) (voir extraction_diagnostics.log) :",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = StatusWarning
+                            )
+                            result.diagnosticsPreview.forEach { warn ->
+                                Text("• $warn", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Inclus : RAPPORT_FACTUEL_COMPLET.md, source_tree/ (Java/Smali/XML/ARSC), native_disasm/, framework_deps/, aosp_source_graft/ et magisk_ksu_module/.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -216,3 +247,54 @@ fun ExtractionResultDialog(
         }
     )
 }
+
+@Composable
+fun ExtractionErrorDialog(
+    errorMessage: String,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Warning, contentDescription = null, tint = StatusDanger)
+                Spacer(Modifier.width(8.dp))
+                Text("Échec de l'extraction")
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "L'opération d'extraction n'a pas pu aboutir :",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+                Text(
+                    text = "Vérifiez les droits Root (su), la partition source sélectionnée et l'autorisation d'accès complet aux fichiers dans Paramètres.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss, modifier = Modifier.testTag("extract_error_ok_button")) {
+                Text("Compris")
+            }
+        }
+    )
+}
+
